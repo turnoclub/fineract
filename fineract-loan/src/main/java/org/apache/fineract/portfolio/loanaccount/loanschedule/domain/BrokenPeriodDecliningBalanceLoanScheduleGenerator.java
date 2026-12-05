@@ -59,7 +59,7 @@ import org.springframework.stereotype.Component;
  * periods.</li>
  * <li>{@code STANDARD}: explicit opt-out, stock Fineract first period.</li>
  * <li>{@code DAYS_360_LEVEL_EMI} (used by Northern Arc): replaces EVERY period, not just the first: EMI = annuity
- * rounded UP to the rupee; interest = round2(round2(balance &times; rate / 100) / 360) &times; days360(start, end);
+ * rounded UP to the rupee; interest = round2(balance &times; round8(rate / 36000)) &times; days360(start, end);
  * principal = EMI &minus; interest; the last installment clears the balance. See
  * {@link #calculateDays360LevelEmiPeriod}.</li>
  * </ul>
@@ -88,8 +88,8 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
     private static final BigDecimal DAILY_RATE_DIVISOR = BigDecimal.valueOf(36000);
     // Monthly rate = annualRate% / 12 / 100 = annualRate / 1200 (also the full 30-day-month interest factor).
     private static final BigDecimal MONTHLY_RATE_DIVISOR = BigDecimal.valueOf(1200);
-    private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
-    private static final BigDecimal DAYS_IN_YEAR_360 = BigDecimal.valueOf(360);
+    // DAYS_360_LEVEL_EMI daily rate scale: 23% -> 0.00063889, as on Northern Arc's demand schedules.
+    private static final int DAYS_360_DAILY_RATE_SCALE = 8;
 
     private final BrokenPeriodMethodResolver brokenPeriodMethodResolver;
 
@@ -217,7 +217,9 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
      * <ul>
      * <li>EMI = plain annuity at annualRate/12, rounded UP to the whole rupee (or the fixedEmiAmount given on the
      * loan).</li>
-     * <li>interest = round2(round2(balance &times; annualRate / 100) / 360) &times; days360(start, end), HALF_UP.
+     * <li>interest = round2(balance &times; round8(annualRate / 36000)) &times; days360(start, end), HALF_UP. The daily
+     * rate is rounded to 8 decimals first (23% &rarr; 0.00063889); rounding the annual interest to paise instead drifts
+     * by 0.30 whenever the daily interest sits next to a half-paise boundary.
      * Period 1 starts at the interest-start date (interestChargedFromDate, else disbursement); later periods start at
      * the previous due date.</li>
      * <li>principal = EMI &minus; interest, so the first installment equals the EMI whatever the broken period; the
@@ -245,8 +247,9 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
 
         final BigDecimal balance = outstandingBalance.getAmount();
         final BigDecimal rate = loanApplicationTerms.getAnnualNominalInterestRate();
-        final BigDecimal annualInterest = balance.multiply(rate).divide(HUNDRED, 2, RoundingMode.HALF_UP);
-        final BigDecimal dailyInterest = annualInterest.divide(DAYS_IN_YEAR_360, 2, RoundingMode.HALF_UP);
+        // NAC rounds the daily rate (rate / 36000) to 8 decimals before applying it; see the class Javadoc.
+        final BigDecimal dailyRate = rate.divide(DAILY_RATE_DIVISOR, DAYS_360_DAILY_RATE_SCALE, RoundingMode.HALF_UP);
+        final BigDecimal dailyInterest = balance.multiply(dailyRate).setScale(2, RoundingMode.HALF_UP);
         final int days = days360(interestStartDate, periodEndDate);
         if (days < 0) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.product.broken.period.method.invalid.dates",

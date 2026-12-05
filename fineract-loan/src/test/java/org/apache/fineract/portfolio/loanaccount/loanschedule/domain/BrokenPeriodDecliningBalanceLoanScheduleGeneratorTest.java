@@ -34,6 +34,7 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.TreeMap;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.organisation.monetary.domain.MonetaryCurrency;
@@ -321,6 +322,69 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGeneratorTest {
     public void nacScheduleMatchesNacDemandsForLoan363491() {
         givenNacLoan(BigDecimal.valueOf(337900), BigDecimal.valueOf(23), 36, LocalDate.of(2026, 11, 3));
         assertNacSchedule(BigDecimal.valueOf(337900), LocalDate.of(2026, 12, 5), NAC_363491_PRINCIPAL, NAC_363491_INTEREST);
+    }
+
+    /**
+     * NAC demand schedule fixture. The last principal is the balance carried through every installment, so any 0.30
+     * rounding drift shows up there. The first due date is given explicitly (installment day 5; a disbursal after the
+     * 20th moves it a further month).
+     */
+    private record NacLoan(String loanId, long amount, int rate, int tenure, LocalDate disbursement, LocalDate firstDue, long emi,
+            String lastPrincipal, String lastInterest) {
+    }
+
+    private static final List<NacLoan> NAC_LOANS = List.of(
+            new NacLoan("19464382", 335000, 23, 36, LocalDate.of(2026, 11, 10), LocalDate.of(2026, 12, 5), 12968, "10672.55", "204.6"),
+            new NacLoan("19639079", 320000, 23, 42, LocalDate.of(2026, 11, 28), LocalDate.of(2027, 1, 5), 11162, "13997.58", "268.2"),
+            new NacLoan("19636925", 342000, 23, 48, LocalDate.of(2026, 11, 28), LocalDate.of(2027, 1, 5), 10962, "14390.8", "275.7"),
+            new NacLoan("19643125", 320000, 22, 42, LocalDate.of(2026, 11, 30), LocalDate.of(2027, 1, 5), 10992, "12783.6", "234.3"),
+            new NacLoan("19636186", 328000, 22, 36, LocalDate.of(2026, 11, 27), LocalDate.of(2027, 1, 5), 12527, "15248.42", "279.6"),
+            new NacLoan("19582247", 196000, 22, 30, LocalDate.of(2026, 11, 21), LocalDate.of(2027, 1, 5), 8553, "11154.32", "204.6"),
+            new NacLoan("19640508", 300000, 23, 36, LocalDate.of(2026, 11, 29), LocalDate.of(2027, 1, 5), 11613, "13585.02", "260.4"),
+            new NacLoan("19637918", 349500, 22, 36, LocalDate.of(2026, 11, 28), LocalDate.of(2027, 1, 5), 13348, "15859.16", "290.7"),
+            new NacLoan("19639748", 360000, 23, 48, LocalDate.of(2026, 11, 29), LocalDate.of(2027, 1, 5), 11539, "14590.6", "279.6"));
+
+    @Test
+    public void nacScheduleMatchesNacDemandsForAllFixtureLoans() {
+        for (final NacLoan loan : NAC_LOANS) {
+            final BigDecimal principal = BigDecimal.valueOf(loan.amount());
+            givenNacLoan(principal, BigDecimal.valueOf(loan.rate()), loan.tenure(), loan.disbursement());
+            final String label = "loan " + loan.loanId() + " (" + loan.amount() + " @ " + loan.rate() + "%)";
+
+            Money balance = Money.of(INR, principal, MC);
+            LocalDate periodStart = loan.firstDue().minusMonths(1);
+            LocalDate due = loan.firstDue();
+            PrincipalInterest result = null;
+            for (int i = 1; i <= loan.tenure(); i++) {
+                result = generator.calculatePrincipalInterestComponentsForPeriod(mock(PaymentPeriodsInOneYearCalculator.class),
+                        BigDecimal.ZERO, Money.zero(INR, MC), Money.zero(INR, MC), Money.zero(INR, MC), Money.zero(INR, MC), balance,
+                        terms, i, MC, new TreeMap<>(), new HashMap<>(), periodStart, due, new ArrayList<>());
+                if (i == 1) {
+                    assertEquals(0, BigDecimal.valueOf(loan.emi()).compareTo(result.principal().plus(result.interest()).getAmount()),
+                            label + " EMI");
+                }
+                balance = balance.minus(result.principal());
+                periodStart = due;
+                due = due.plusMonths(1);
+            }
+            assertEquals(0, new BigDecimal(loan.lastPrincipal()).compareTo(result.principal().getAmount()),
+                    label + " last principal was " + result.principal().getAmount());
+            assertEquals(0, new BigDecimal(loan.lastInterest()).compareTo(result.interest().getAmount()),
+                    label + " last interest was " + result.interest().getAmount());
+            assertEquals(0, BigDecimal.ZERO.compareTo(balance.getAmount()), label + " closing balance");
+        }
+    }
+
+    @Test
+    public void nacRoundsDailyRateToEightDecimals() {
+        // 290449.30 x 23/36000 = 185.5648 (-> 185.56), but NAC applies 0.00063889 -> 185.5652 -> 185.57 x 30 days.
+        givenNacLoan(BigDecimal.valueOf(342000), BigDecimal.valueOf(23), 48, LocalDate.of(2026, 11, 28));
+        assertEquals(new BigDecimal("5567.10"),
+                generate(new BigDecimal("290449.30"), LocalDate.of(2027, 11, 5), LocalDate.of(2027, 12, 5), 12).interest().getAmount());
+        // 77702.86 x 22/36000 = 47.48508 (-> 47.49), but NAC applies 0.00061111 -> 47.48498 -> 47.48 x 30 days.
+        givenNacLoan(BigDecimal.valueOf(349500), BigDecimal.valueOf(22), 36, LocalDate.of(2026, 11, 28));
+        assertEquals(new BigDecimal("1424.40"),
+                generate(new BigDecimal("77702.86"), LocalDate.of(2029, 6, 5), LocalDate.of(2029, 7, 5), 31).interest().getAmount());
     }
 
     @Test
