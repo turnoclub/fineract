@@ -24,7 +24,7 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.Collection;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.SortedMap;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
@@ -106,7 +106,7 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
             final BigDecimal interestCalculationGraceOnRepaymentPeriodFraction, final Money totalCumulativePrincipal,
             final Money totalCumulativeInterest, final Money totalInterestDueForLoan, final Money cumulatingInterestPaymentDueToGrace,
             final Money outstandingBalance, final LoanApplicationTerms loanApplicationTerms, final int periodNumber, final MathContext mc,
-            final TreeMap<LocalDate, Money> principalVariation, final Map<LocalDate, Money> compoundingMap, final LocalDate periodStartDate,
+            final SortedMap<LocalDate, Money> principalVariation, final Map<LocalDate, Money> compoundingMap, final LocalDate periodStartDate,
             final LocalDate periodEndDate, final Collection<LoanTermVariationsData> termVariations) {
 
         // Per-product method, memoized on the terms (DAYS_360_LEVEL_EMI needs it for every period).
@@ -231,7 +231,7 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
      */
     private PrincipalInterest calculateDays360LevelEmiPeriod(final Money outstandingBalance,
             final Money cumulatingInterestPaymentDueToGrace, final LoanApplicationTerms loanApplicationTerms, final int periodNumber,
-            final LocalDate periodStartDate, final LocalDate periodEndDate, final TreeMap<LocalDate, Money> principalVariation,
+            final LocalDate periodStartDate, final LocalDate periodEndDate, final SortedMap<LocalDate, Money> principalVariation,
             final Collection<LoanTermVariationsData> termVariations) {
         validateDays360LevelEmiTerms(loanApplicationTerms, principalVariation, termVariations);
 
@@ -278,7 +278,7 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         return new PrincipalInterest(principal, interest, cumulatingInterestPaymentDueToGrace);
     }
 
-    private static void validateDays360LevelEmiTerms(final LoanApplicationTerms terms, final TreeMap<LocalDate, Money> principalVariation,
+    private static void validateDays360LevelEmiTerms(final LoanApplicationTerms terms, final SortedMap<LocalDate, Money> principalVariation,
             final Collection<LoanTermVariationsData> termVariations) {
         final boolean monthly = terms.getRepaymentPeriodFrequencyType() == PeriodFrequencyType.MONTHS
                 && Integer.valueOf(1).equals(terms.getRepaymentEvery());
