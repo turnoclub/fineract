@@ -24,6 +24,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.fineract.accounting.glaccount.data.GLAccountData;
 import org.apache.fineract.accounting.glaccount.domain.GLAccount;
 import org.apache.fineract.accounting.glaccount.domain.GLAccountRepositoryWrapper;
@@ -38,6 +39,8 @@ import org.apache.fineract.commands.service.PortfolioCommandSourceWritePlatformS
 import org.apache.fineract.infrastructure.bulkimport.constants.ChartOfAccountsConstants;
 import org.apache.fineract.infrastructure.bulkimport.constants.TemplatePopulateImportConstants;
 import org.apache.fineract.infrastructure.bulkimport.data.Count;
+import org.apache.fineract.infrastructure.bulkimport.data.GlobalEntityType;
+import org.apache.fineract.infrastructure.bulkimport.importhandler.BulkImportTemplateLayout;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandler;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandlerUtils;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.helper.CodeValueDataIdSerializer;
@@ -82,23 +85,29 @@ public class ChartOfAccountsImportHandler implements ImportHandler {
         List<CreditDebit> credits = new ArrayList<>();
         List<CreditDebit> debits = new ArrayList<>();
 
-        boolean flagForOpBal = readExcelFile(workbook, glAccounts);
-        return importEntity(workbook, glAccounts, glTransactions, credits, debits, flagForOpBal, locale, dateFormat);
+        AtomicInteger errorCount = new AtomicInteger();
+        boolean flagForOpBal = readExcelFile(workbook, glAccounts, errorCount);
+        return importEntity(workbook, glAccounts, glTransactions, credits, debits, flagForOpBal, locale, dateFormat, errorCount.get());
     }
 
-    private boolean readExcelFile(final Workbook workbook, final List<GLAccountData> glAccounts) {
+    private boolean readExcelFile(final Workbook workbook, final List<GLAccountData> glAccounts, AtomicInteger errorCount) {
         Sheet chartOfAccountsSheet = workbook.getSheet(TemplatePopulateImportConstants.CHART_OF_ACCOUNTS_SHEET_NAME);
-        Integer noOfEntries = ImportHandlerUtils.getNumberOfRows(chartOfAccountsSheet, TemplatePopulateImportConstants.FIRST_COLUMN_INDEX);
+        Integer noOfEntries = BulkImportTemplateLayout.of(GlobalEntityType.CHART_OF_ACCOUNTS).countRows(chartOfAccountsSheet);
         boolean flagForOpBal = false;
         for (int rowIndex = 1; rowIndex <= noOfEntries; rowIndex++) {
             Row row;
             row = chartOfAccountsSheet.getRow(rowIndex);
             if (ImportHandlerUtils.isNotImported(row, ChartOfAccountsConstants.STATUS_COL)) {
-                glAccounts.add(readGlAccounts(row));
-                if (ImportHandlerUtils.readAsString(ChartOfAccountsConstants.OFFICE_COL, row) != null) {
-                    flagForOpBal = true;
-                } else {
-                    flagForOpBal = false;
+                try {
+                    glAccounts.add(readGlAccounts(row));
+                    if (ImportHandlerUtils.readAsString(ChartOfAccountsConstants.OFFICE_COL, row) != null) {
+                        flagForOpBal = true;
+                    } else {
+                        flagForOpBal = false;
+                    }
+                } catch (RuntimeException re) {
+                    ImportHandlerUtils.logReadExcelError(re, chartOfAccountsSheet, rowIndex, ChartOfAccountsConstants.STATUS_COL,
+                            errorCount);
                 }
             }
         }
@@ -142,7 +151,8 @@ public class ChartOfAccountsImportHandler implements ImportHandler {
 
     private Count importEntity(final Workbook workbook, final List<GLAccountData> glAccounts, final List<JournalEntryData> glTransactions,
             final List<CreditDebit> credits, final List<CreditDebit> debits, final boolean flagForOpBal, final String locale,
-            final String dateFormat) {
+            final String dateFormat, final int readErrorCount) {
+        int errorCount = readErrorCount;
         Sheet chartOfAccountsSheet = workbook.getSheet(TemplatePopulateImportConstants.CHART_OF_ACCOUNTS_SHEET_NAME);
 
         GsonBuilder gsonBuilder = GoogleGsonSerializerHelper.createGsonBuilder();
@@ -151,8 +161,7 @@ public class ChartOfAccountsImportHandler implements ImportHandler {
         gsonBuilder.registerTypeAdapter(LocalDate.class, new DateSerializer(dateFormat, locale));
         gsonBuilder.registerTypeAdapter(CurrencyData.class, new CurrencyDateCodeSerializer());
         int successCount = 0;
-        int errorCount = 0;
-        String errorMessage = "";
+        String errorMessage;
 
         if (glAccounts != null) {
             for (GLAccountData glAccount : glAccounts) {
@@ -215,7 +224,7 @@ public class ChartOfAccountsImportHandler implements ImportHandler {
             final List<CreditDebit> credits, final List<CreditDebit> debits, final String locale, final String dateFormat) {
 
         Sheet chartOfAccountsSheet = workbook.getSheet(TemplatePopulateImportConstants.CHART_OF_ACCOUNTS_SHEET_NAME);
-        Integer noOfEntries = ImportHandlerUtils.getNumberOfRows(chartOfAccountsSheet, TemplatePopulateImportConstants.FIRST_COLUMN_INDEX);
+        Integer noOfEntries = BulkImportTemplateLayout.of(GlobalEntityType.CHART_OF_ACCOUNTS).countRows(chartOfAccountsSheet);
         for (int rowIndex = 1; rowIndex <= noOfEntries; rowIndex++) {
             Row row;
             row = chartOfAccountsSheet.getRow(rowIndex);

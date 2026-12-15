@@ -88,6 +88,7 @@ public final class ExternalEventConfigurationTestData {
             "LoanTransactionMakeRepaymentPreBusinessEvent", //
             "WorkingCapitalLoanRepaymentTransactionBusinessEvent", //
             "WorkingCapitalLoanCreditBalanceRefundTransactionBusinessEvent", //
+            "WorkingCapitalLoanChargebackTransactionBusinessEvent", //
             "LoanTransactionMerchantIssuedRefundPostBusinessEvent", //
             "LoanTransactionMerchantIssuedRefundPreBusinessEvent", //
             "LoanTransactionPayoutRefundPostBusinessEvent", //
@@ -163,6 +164,9 @@ public final class ExternalEventConfigurationTestData {
             "LoanBuyDownFeeAdjustmentTransactionCreatedBusinessEvent", //
             "LoanBuyDownFeeAmortizationTransactionCreatedBusinessEvent", //
             "LoanBuyDownFeeAmortizationAdjustmentTransactionCreatedBusinessEvent", //
+            "LoanDeferredChargeTransactionCreatedBusinessEvent", //
+            "LoanDeferredChargeAmortizationTransactionCreatedBusinessEvent", //
+            "LoanDeferredChargeAmortizationAdjustmentTransactionCreatedBusinessEvent", //
             "LoanApprovedAmountChangedBusinessEvent", //
             "SavingsAccountsStayedLockedBusinessEvent", //
             "SavingsAccountForceWithdrawalBusinessEvent", //

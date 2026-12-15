@@ -37,8 +37,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.accounting.common.AccountingConstants.FinancialActivity;
 import org.apache.fineract.client.feign.util.CallFailedRuntimeException;
@@ -48,6 +50,7 @@ import org.apache.fineract.client.models.GetFixedDepositAccountsAccountIdSummary
 import org.apache.fineract.client.models.GetFixedDepositAccountsAccountIdTransactionsResponse;
 import org.apache.fineract.client.models.GetFixedDepositAccountsStatus;
 import org.apache.fineract.client.models.GetInterestRateChartsChartSlabs;
+import org.apache.fineract.client.models.JournalEntryTransactionItem;
 import org.apache.fineract.client.models.PostFixedDepositAccountsRequest;
 import org.apache.fineract.client.models.PostFixedDepositProductsRequest;
 import org.apache.fineract.client.models.PostSavingsAccountsResponse;
@@ -215,7 +218,7 @@ public class FixedDepositTest extends FeignDepositTestBase {
         final Account liabilityAccount = accountHelper.createLiabilityAccount();
 
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
@@ -245,13 +248,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -262,7 +265,7 @@ public class FixedDepositTest extends FeignDepositTestBase {
         Integer numberOfDaysLeft = daysInMonth - currentDate + 1;
         todaysDate.add(Calendar.DATE, numberOfDaysLeft);
         final String INTEREST_POSTED_DATE = dateFormat.format(todaysDate.getTime());
-        final String CLOSED_ON_DATE = dateFormat.format(Calendar.getInstance().getTime());
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getCalendarOfTenant(TimeZone.getDefault()).getTime());
 
         Long clientId = clientHelper.createClient();
         Assertions.assertNotNull(clientId);
@@ -310,6 +313,67 @@ public class FixedDepositTest extends FeignDepositTestBase {
         BigDecimal maturityAmount = fixedDepositHelper.getAccount(fixedDepositAccountId).getMaturityAmount();
         journalEntryHelper.checkJournalEntryForAssetAccount(assetAccount, CLOSED_ON_DATE, credit(assetAccount, maturityAmount));
         journalEntryHelper.checkJournalEntryForLiabilityAccount(liabilityAccount, CLOSED_ON_DATE, debit(liabilityAccount, maturityAmount));
+        journalEntryHelper.checkExactJournalEntriesForAccount(assetAccount, CLOSED_ON_DATE, credit(assetAccount, maturityAmount));
+    }
+
+    @Test
+    public void testFixedDepositAccountPrematureClosureDoesNotDuplicateJournalEntries() {
+        final Account assetAccount = accountHelper.createAssetAccount();
+        final Account incomeAccount = accountHelper.createIncomeAccount();
+        final Account expenseAccount = accountHelper.createExpenseAccount();
+        final Account liabilityAccount = accountHelper.createLiabilityAccount();
+
+        DateTimeFormatter dateFormat = new DateTimeFormatterBuilder().appendPattern("dd MMMM yyyy").toFormatter(Locale.US);
+        LocalDate openedOn = Utils.getLocalDateOfTenant().minusDays(133);
+        final String VALID_FROM = dateFormat.format(openedOn.minusMonths(3));
+        final String VALID_TO = dateFormat.format(openedOn.plusYears(10));
+        final String OPENED_ON_DATE = dateFormat.format(openedOn);
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getLocalDateOfTenant());
+
+        Long clientId = clientHelper.createClient();
+        Assertions.assertNotNull(clientId);
+
+        Long fixedDepositProductId = createFixedDepositProduct(VALID_FROM, VALID_TO, CASH_BASED, assetAccount, liabilityAccount,
+                incomeAccount, expenseAccount);
+        Assertions.assertNotNull(fixedDepositProductId);
+
+        Long fixedDepositAccountId = applyForFixedDepositApplication(clientId, fixedDepositProductId, OPENED_ON_DATE, WHOLE_TERM,
+                DepositTestData.DEPOSIT_AMOUNT, 12);
+        Assertions.assertNotNull(fixedDepositAccountId);
+
+        fixedDepositHelper.approve(fixedDepositAccountId, OPENED_ON_DATE);
+        fixedDepositHelper.activate(fixedDepositAccountId, OPENED_ON_DATE);
+        DepositTestValidators.verifyFixedDepositIsActive(statusOf(fixedDepositAccountId));
+
+        BigDecimal depositAmount = fixedDepositHelper.getSummary(fixedDepositAccountId).getTotalDeposits();
+
+        fixedDepositHelper.calculatePrematureAmount(fixedDepositAccountId, CLOSED_ON_DATE);
+
+        Assertions.assertNotNull(fixedDepositHelper
+                .prematureClose(fixedDepositAccountId, CLOSED_ON_DATE, CLOSURE_TYPE_WITHDRAW_DEPOSIT, null).getResourceId());
+        DepositTestValidators.verifyFixedDepositAccountIsPrematureClosed(statusOf(fixedDepositAccountId));
+
+        BigDecimal interestPosted = fixedDepositHelper.getSummary(fixedDepositAccountId).getTotalInterestPosted();
+        BigDecimal payoutAmount = fixedDepositHelper.getAccount(fixedDepositAccountId).getMaturityAmount();
+        assertWithinThreshold(depositAmount.add(interestPosted), payoutAmount, "Payout must equal deposit + interest posted");
+
+        // the premature-close command returns the account id, so the closing transaction id is taken from the payout
+        // entry
+        String closingTransactionId = journalEntryHelper.getJournalEntryTransactionIdByAccount(assetAccount, CLOSED_ON_DATE,
+                credit(assetAccount, payoutAmount));
+        Assertions.assertFalse(closingTransactionId.isEmpty(), "The payout journal entry must exist");
+
+        // the closing transaction id must carry exactly one debit and one credit leg, not two of each
+        assertEquals(2, journalEntryHelper.getJournalEntriesByTransactionId(closingTransactionId).getPageItems().size(),
+                "The closing transaction id must not carry a duplicated payout entry");
+
+        // the deposit control (liability) GL must net to zero -- interest credited, then debited away by the payout
+        // -- once the account is closed, not left with a dangling debit from a duplicate post
+        journalEntryHelper.checkExactJournalEntriesForAccount(liabilityAccount, CLOSED_ON_DATE, credit(liabilityAccount, interestPosted),
+                debit(liabilityAccount, payoutAmount));
+
+        // the cash (asset) GL must show exactly one payout credit, not the fund source understated twice
+        journalEntryHelper.checkExactJournalEntriesForAccount(assetAccount, CLOSED_ON_DATE, credit(assetAccount, payoutAmount));
     }
 
     @Test
@@ -323,13 +387,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -340,7 +404,7 @@ public class FixedDepositTest extends FeignDepositTestBase {
         Integer numberOfDaysLeft = daysInMonth - currentDate + 1;
         todaysDate.add(Calendar.DATE, numberOfDaysLeft);
         final String INTEREST_POSTED_DATE = dateFormat.format(todaysDate.getTime());
-        final String CLOSED_ON_DATE = dateFormat.format(Calendar.getInstance().getTime());
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getCalendarOfTenant(TimeZone.getDefault()).getTime());
 
         Long clientId = clientHelper.createClient();
         Assertions.assertNotNull(clientId);
@@ -564,13 +628,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -581,7 +645,7 @@ public class FixedDepositTest extends FeignDepositTestBase {
         Integer numberOfDaysLeft = daysInMonth - currentDate + 1;
         todaysDate.add(Calendar.DATE, numberOfDaysLeft);
         final String INTEREST_POSTED_DATE = dateFormat.format(todaysDate.getTime());
-        final String CLOSED_ON_DATE = dateFormat.format(Calendar.getInstance().getTime());
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getCalendarOfTenant(TimeZone.getDefault()).getTime());
 
         Long clientId = clientHelper.createClient();
         Assertions.assertNotNull(clientId);
@@ -672,13 +736,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -689,7 +753,7 @@ public class FixedDepositTest extends FeignDepositTestBase {
         Integer numberOfDaysLeft = daysInMonth - currentDate + 1;
         todaysDate.add(Calendar.DATE, numberOfDaysLeft);
         final String INTEREST_POSTED_DATE = dateFormat.format(todaysDate.getTime());
-        final String CLOSED_ON_DATE = dateFormat.format(Calendar.getInstance().getTime());
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getCalendarOfTenant(TimeZone.getDefault()).getTime());
 
         Long clientId = clientHelper.createClient();
         Assertions.assertNotNull(clientId);
@@ -738,13 +802,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
     public void testFixedDepositAccountUpdation() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         String submittedOnDate = dateFormat.format(todaysDate.getTime());
 
@@ -772,13 +836,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
     public void testFixedDepositAccountUndoApproval() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -805,13 +869,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
     public void testFixedDepositAccountRejectedAndClosed() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String REJECTED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -836,13 +900,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
     public void testFixedDepositAccountWithdrawnByClientAndClosed() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String WITHDRAWN_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -867,13 +931,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
     public void testFixedDepositAccountIsDeleted() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
 
@@ -955,13 +1019,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar chartDate = Calendar.getInstance();
+        Calendar chartDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         chartDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(chartDate.getTime());
         chartDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(chartDate.getTime());
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         Integer currentDate = Integer.valueOf(currentDateFormat.format(todaysDate.getTime()));
         todaysDate.add(Calendar.DATE, -(currentDate - 1));
@@ -984,7 +1048,7 @@ public class FixedDepositTest extends FeignDepositTestBase {
         DateFormat currentMonthFormat = new SimpleDateFormat("MM");
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.YEAR, -1);
         Integer currentMonth = Integer.valueOf(currentMonthFormat.format(todaysDate.getTime()));
         todaysDate.add(Calendar.MONTH, 12 - currentMonth);
@@ -1155,13 +1219,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
 
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -1197,14 +1261,14 @@ public class FixedDepositTest extends FeignDepositTestBase {
 
             DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-            Calendar todaysDate = Calendar.getInstance();
+            Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
             int currentYear = todaysDate.get(Calendar.YEAR);
             todaysDate.set(currentYear, Calendar.JANUARY, 1);
             final String VALID_FROM = dateFormat.format(todaysDate.getTime());
             todaysDate.set(currentYear + 1, Calendar.MARCH, 1);
             final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-            todaysDate = Calendar.getInstance();
+            todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
             todaysDate.set(currentYear, Calendar.JANUARY, 1);
             final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
             final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -1246,14 +1310,14 @@ public class FixedDepositTest extends FeignDepositTestBase {
 
             DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-            Calendar todaysDate = Calendar.getInstance();
+            Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
             int currentYear = todaysDate.get(Calendar.YEAR);
             todaysDate.set(currentYear, Calendar.JANUARY, 1);
             final String VALID_FROM = dateFormat.format(todaysDate.getTime());
             todaysDate.set(currentYear + 1, Calendar.MARCH, 1);
             final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-            todaysDate = Calendar.getInstance();
+            todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
             todaysDate.set(currentYear, Calendar.JANUARY, 1);
             final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
             final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -1287,6 +1351,67 @@ public class FixedDepositTest extends FeignDepositTestBase {
             Assertions.assertEquals(0, maturityAmount.compareTo(reinvestedDeposit.getSummary().getAccountBalance()),
                     "The new deposit must hold the maturity amount " + maturityAmount + ", but holds "
                             + reinvestedDeposit.getSummary().getAccountBalance());
+
+            journalEntryHelper.checkExactJournalEntriesForAccount(assetAccount, VALID_TO, credit(assetAccount, maturityAmount),
+                    debit(assetAccount, maturityAmount));
+        } finally {
+            globalConfigurationHelper.updateGlobalConfiguration(GlobalConfigurationConstants.ENABLE_BUSINESS_DATE,
+                    new PutGlobalConfigurationsRequest().enabled(false));
+        }
+    }
+
+    @Test
+    public void testInterestPostingJobDoesNotPostPastMaturityOfAnUnmaturedDeposit() {
+        try {
+            final Account assetAccount = accountHelper.createAssetAccount();
+            final Account liabilityAccount = accountHelper.createLiabilityAccount();
+            final Account incomeAccount = accountHelper.createIncomeAccount();
+            final Account expenseAccount = accountHelper.createExpenseAccount();
+
+            DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
+
+            Calendar todaysDate = Calendar.getInstance();
+            int currentYear = todaysDate.get(Calendar.YEAR);
+            todaysDate.set(currentYear, Calendar.JANUARY, 1);
+            final String VALID_FROM = dateFormat.format(todaysDate.getTime());
+            todaysDate.set(currentYear + 1, Calendar.MARCH, 1);
+            final String VALID_TO = dateFormat.format(todaysDate.getTime());
+
+            todaysDate = Calendar.getInstance();
+            todaysDate.set(currentYear, Calendar.JANUARY, 1);
+            final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
+            final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
+
+            globalConfigurationHelper.updateGlobalConfiguration(GlobalConfigurationConstants.ENABLE_BUSINESS_DATE,
+                    new PutGlobalConfigurationsRequest().enabled(true));
+            businessDateHelper.updateBusinessDate(BusinessDateType.BUSINESS_DATE.name(), LocalDate.of(currentYear + 1, 3, 1).toString());
+
+            Long fixedDepositProductId = createFixedDepositProduct(VALID_FROM, VALID_TO, CASH_BASED, assetAccount, liabilityAccount,
+                    incomeAccount, expenseAccount);
+            Long clientId = clientHelper.createClient();
+            Long fixedDepositAccountId = applyForFixedDepositApplication(clientId, fixedDepositProductId, SUBMITTED_ON_DATE, WHOLE_TERM,
+                    new BigDecimal("100000"), 6);
+            fixedDepositHelper.approve(fixedDepositAccountId, APPROVED_ON_DATE);
+            fixedDepositHelper.activate(fixedDepositAccountId, APPROVED_ON_DATE);
+            final LocalDate maturityDate = fixedDepositHelper.getAccount(fixedDepositAccountId).getMaturityDate();
+            Assertions.assertTrue(maturityDate.isBefore(LocalDate.of(currentYear + 1, 2, 1)), "The deposit must be past maturity");
+
+            // The maturity job has not run, as when it rolled back or has not started yet: the deposit is still active.
+            schedulerHelper.executeAndAwaitJob("Post Interest For Savings");
+
+            List<LocalDate> postingsAfterMaturity = fixedDepositHelper.getTransactions(fixedDepositAccountId).stream()
+                    .filter(transaction -> !Boolean.TRUE.equals(transaction.getReversed()))
+                    .filter(transaction -> transaction.getTransactionType() != null
+                            && Boolean.TRUE.equals(transaction.getTransactionType().getInterestPosting()))
+                    .map(GetFixedDepositAccountsAccountIdTransactionsResponse::getDate).filter(date -> date.isAfter(maturityDate)).toList();
+            Assertions.assertTrue(postingsAfterMaturity.isEmpty(),
+                    "No interest may be posted after maturity on " + maturityDate + ", but was on " + postingsAfterMaturity);
+
+            schedulerHelper.executeAndAwaitJob("Update Deposit Accounts Maturity details");
+            Assertions.assertTrue(
+                    Boolean.TRUE.equals(statusOf(fixedDepositAccountId).getMatured())
+                            || Boolean.TRUE.equals(statusOf(fixedDepositAccountId).getClosed()),
+                    "The maturity job must still mature the deposit");
         } finally {
             globalConfigurationHelper.updateGlobalConfiguration(GlobalConfigurationConstants.ENABLE_BUSINESS_DATE,
                     new PutGlobalConfigurationsRequest().enabled(false));
@@ -1312,14 +1437,14 @@ public class FixedDepositTest extends FeignDepositTestBase {
 
             DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-            Calendar todaysDate = Calendar.getInstance();
+            Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
             int currentYear = todaysDate.get(Calendar.YEAR);
             todaysDate.set(currentYear, Calendar.JANUARY, 1);
             final String VALID_FROM = dateFormat.format(todaysDate.getTime());
             todaysDate.set(currentYear + 1, Calendar.JANUARY, 1);
             final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-            todaysDate = Calendar.getInstance();
+            todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
             todaysDate.set(currentYear, Calendar.JANUARY, 1);
             final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
             final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -1359,6 +1484,88 @@ public class FixedDepositTest extends FeignDepositTestBase {
     }
 
     @Test
+    public void testMaturityJobPostsJournalEntriesOnceForReinvest() {
+        verifyMaturityJobPostsEachTransactionOnce(CLOSURE_TYPE_REINVEST);
+    }
+
+    @Test
+    public void testMaturityJobPostsJournalEntriesOnceForReinvestPrincipalOnly() {
+        verifyMaturityJobPostsEachTransactionOnce(CLOSURE_TYPE_REINVEST_PRINCIPAL_ONLY);
+    }
+
+    @Test
+    public void testMaturityJobPostsJournalEntriesOnceForTransferToSavings() {
+        verifyMaturityJobPostsEachTransactionOnce(CLOSURE_TYPE_TRANSFER_TO_SAVINGS);
+    }
+
+    private void verifyMaturityJobPostsEachTransactionOnce(final int maturityInstructionId) {
+        try {
+            final Account assetAccount = accountHelper.createAssetAccount();
+            final Account liabilityAccount = accountHelper.createLiabilityAccount();
+            final Account incomeAccount = accountHelper.createIncomeAccount();
+            final Account expenseAccount = accountHelper.createExpenseAccount();
+
+            DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
+
+            Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
+            int currentYear = todaysDate.get(Calendar.YEAR);
+            todaysDate.set(currentYear, Calendar.JANUARY, 1);
+            final String VALID_FROM = dateFormat.format(todaysDate.getTime());
+            final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
+            todaysDate.set(currentYear + 1, Calendar.MARCH, 1);
+            final String VALID_TO = dateFormat.format(todaysDate.getTime());
+
+            globalConfigurationHelper.updateGlobalConfiguration(GlobalConfigurationConstants.ENABLE_BUSINESS_DATE,
+                    new PutGlobalConfigurationsRequest().enabled(true));
+            businessDateHelper.updateBusinessDate(BusinessDateType.BUSINESS_DATE.name(), LocalDate.of(currentYear + 1, 3, 1).toString());
+
+            Long fixedDepositProductId = createFixedDepositProduct(VALID_FROM, VALID_TO, CASH_BASED, assetAccount, liabilityAccount,
+                    incomeAccount, expenseAccount);
+            Long clientId = clientHelper.createClient();
+
+            PostFixedDepositAccountsRequest request = DepositRequestBuilders
+                    .fixedDepositAccount(clientId, fixedDepositProductId, SUBMITTED_ON_DATE, WHOLE_TERM)
+                    .maturityInstructionId(maturityInstructionId);
+            if (maturityInstructionId == CLOSURE_TYPE_TRANSFER_TO_SAVINGS) {
+                getMappedLiabilityFinancialAccount();
+                Long savingsProductId = createSavingsProduct(MINIMUM_OPENING_BALANCE, CASH_BASED, assetAccount, liabilityAccount,
+                        incomeAccount, expenseAccount);
+                Long savingsId = savingsHelper.submitApplication(clientId, savingsProductId, SUBMITTED_ON_DATE).getSavingsId();
+                savingsHelper.approveSavings(savingsId, SUBMITTED_ON_DATE);
+                savingsHelper.activateSavings(savingsId, SUBMITTED_ON_DATE);
+                request.transferToSavingsId(savingsId);
+            }
+            Long fixedDepositAccountId = fixedDepositHelper.submitApplication(request).getSavingsId();
+            fixedDepositHelper.approve(fixedDepositAccountId, SUBMITTED_ON_DATE);
+            fixedDepositHelper.activate(fixedDepositAccountId, SUBMITTED_ON_DATE);
+
+            schedulerHelper.executeAndAwaitJob("Update Deposit Accounts Maturity details");
+
+            List<GetFixedDepositAccountsAccountIdTransactionsResponse> transactions = fixedDepositHelper
+                    .getTransactions(fixedDepositAccountId).stream().filter(transaction -> !Boolean.TRUE.equals(transaction.getReversed()))
+                    .toList();
+            Assertions.assertTrue(
+                    transactions.stream()
+                            .anyMatch(transaction -> transaction.getTransactionType() != null
+                                    && Boolean.TRUE.equals(transaction.getTransactionType().getWithdrawal())),
+                    "The maturity job must pay out the deposit");
+
+            // Check every transaction of the deposit, so a transaction that is not posted at all fails as well
+            Map<String, List<JournalEntryTransactionItem>> entriesByTransaction = journalEntryHelper
+                    .getJournalEntriesForSavings(fixedDepositAccountId).getPageItems().stream()
+                    .collect(Collectors.groupingBy(JournalEntryTransactionItem::getTransactionId));
+            for (GetFixedDepositAccountsAccountIdTransactionsResponse transaction : transactions) {
+                String transactionId = "S" + transaction.getId();
+                Assertions.assertEquals(2, entriesByTransaction.getOrDefault(transactionId, List.of()).size(),
+                        "Transaction " + transactionId + " must be posted once (one debit, one credit)");
+            }
+        } finally {
+            globalConfigurationHelper.updateGlobalConfiguration(GlobalConfigurationConstants.ENABLE_BUSINESS_DATE,
+                    new PutGlobalConfigurationsRequest().enabled(false));
+        }
+    }
+
+    @Test
     public void testFixedDepositAccountUndoTransaction() {
         final Account assetAccount = accountHelper.createAssetAccount();
         final Account liabilityAccount = accountHelper.createLiabilityAccount();
@@ -1367,13 +1574,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
 
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -1402,7 +1609,7 @@ public class FixedDepositTest extends FeignDepositTestBase {
 
         // Fineract posts interest at the last day of the posting period, which for a MONTHLY product is the end of
         // the month the account was activated in.
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         Integer currentDay = Integer.valueOf(new SimpleDateFormat("dd", Locale.US).format(todaysDate.getTime()));
         Integer daysInMonth = todaysDate.getActualMaximum(Calendar.DATE);
@@ -1444,13 +1651,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
 
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -1677,13 +1884,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
     @Test
     public void testFixedDepositAccountWithRateChartOverriddenLifecycle() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -1734,13 +1941,13 @@ public class FixedDepositTest extends FeignDepositTestBase {
     @Test
     public void testFixedDepositAccountWithRateChartOverriddenEndToEnd() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());

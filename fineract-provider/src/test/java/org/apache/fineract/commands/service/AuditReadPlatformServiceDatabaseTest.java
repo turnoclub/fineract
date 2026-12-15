@@ -1,0 +1,195 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.fineract.commands.service;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import com.querydsl.core.types.dsl.Wildcard;
+import com.querydsl.sql.SQLQueryFactory;
+import java.sql.Timestamp;
+import java.util.List;
+import javax.sql.DataSource;
+import lombok.RequiredArgsConstructor;
+import org.apache.fineract.commands.data.AuditData;
+import org.apache.fineract.commands.data.request.AuditRequest;
+import org.apache.fineract.commands.exception.CommandNotFoundException;
+import org.apache.fineract.infrastructure.core.data.PaginationParameters;
+import org.apache.fineract.infrastructure.core.data.PaginationParametersDataValidator;
+import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
+import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
+import org.apache.fineract.infrastructure.core.service.Page;
+import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
+import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.infrastructure.security.service.SqlValidator;
+import org.apache.fineract.test.querydsl.QuerydslDatabaseTest;
+import org.apache.fineract.useradministration.domain.AppUser;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.Answers;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.test.context.TestConstructor;
+import org.springframework.test.context.TestConstructor.AutowireMode;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * Runs {@link AuditReadPlatformService#retrieveAuditEntry} and
+ * {@link AuditReadPlatformService#retrievePaginatedAuditEntries} through the Spring proxy against a real database, so
+ * the query factory's {@code SpringConnectionProvider} fails here, as in production, if the method is not
+ * transactional.
+ */
+@RequiredArgsConstructor
+@TestConstructor(autowireMode = AutowireMode.ALL)
+@Import(AuditReadPlatformServiceDatabaseTest.ServiceConfiguration.class)
+class AuditReadPlatformServiceDatabaseTest extends QuerydslDatabaseTest {
+
+    private static final long AUDIT_ID = 990_001L;
+    private static final long SECOND_AUDIT_ID = 990_002L;
+    private static final long THIRD_AUDIT_ID = 990_003L;
+
+    private final JdbcTemplate jdbcTemplate;
+    private final AuditReadPlatformService auditReadPlatformService;
+
+    private final JdbcTransactionManager jdbcTransactionManager;
+
+    @MockitoSpyBean
+    private SQLQueryFactory queryFactory;
+
+    @Configuration
+    static class ServiceConfiguration {
+
+        @Bean
+        JdbcTransactionManager jdbcTransactionManager(final DataSource dataSource) {
+            return new JdbcTransactionManager(dataSource);
+        }
+
+        @Bean
+        AuditReadPlatformService auditReadPlatformService(final JdbcTemplate jdbcTemplate, final SQLQueryFactory queryFactory) {
+            final AppUser headOfficeUser = mock(AppUser.class, Answers.RETURNS_DEEP_STUBS);
+            when(headOfficeUser.getOffice().getHierarchy()).thenReturn(".");
+            final PlatformSecurityContext context = mock(PlatformSecurityContext.class);
+            when(context.authenticatedUser()).thenReturn(headOfficeUser);
+            return new AuditReadPlatformServiceImpl(jdbcTemplate, context, new FromJsonHelper(), null, null, null, null, null, null,
+                    new PaginationParametersDataValidator(), null, null, mock(SqlValidator.class), queryFactory);
+        }
+    }
+
+    @BeforeEach
+    void setUp() {
+        ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "UTC", null));
+        insertAudit(AUDIT_ID, "CREATE", "OFFICE", "2026-01-10 04:30:00");
+        insertAudit(SECOND_AUDIT_ID, "UPDATE", "OFFICE", "2026-01-10 05:00:00");
+    }
+
+    private void insertAudit(long id, String action, String entity, String madeOn) {
+        jdbcTemplate.update(
+                "insert into m_portfolio_command_source (id, action_name, entity_name, office_id, resource_id, api_get_url, "
+                        + "command_as_json, maker_id, made_on_date, made_on_date_utc, status, idempotency_key) "
+                        + "values (?, ?, ?, 1, 1, '/offices/1', '{}', 1, ?, ?, 1, ?)",
+                id, action, entity, Timestamp.valueOf(madeOn), Timestamp.valueOf(madeOn), "audit-test-" + id);
+    }
+
+    @AfterEach
+    void tearDown() {
+        jdbcTemplate.update("delete from m_portfolio_command_source where id in (?, ?, ?)", AUDIT_ID, SECOND_AUDIT_ID, THIRD_AUDIT_ID);
+        ThreadLocalContextUtil.reset();
+    }
+
+    @Test
+    void retrievesTheEntryWithItsJoinedNames() {
+        final AuditData data = auditReadPlatformService.retrieveAuditEntry(AUDIT_ID);
+
+        assertEquals(AUDIT_ID, data.getId());
+        assertEquals("CREATE", data.getActionName());
+        assertEquals("OFFICE", data.getEntityName());
+        assertEquals(1L, data.getResourceId());
+        assertEquals("mifos", data.getMaker());
+        assertEquals("Head Office", data.getOfficeName());
+        assertEquals(1L, data.getOfficeId());
+        assertEquals("Processed", data.getProcessingResult());
+        assertEquals("/offices/1", data.getUrl());
+    }
+
+    @Test
+    void throwsWhenTheEntryDoesNotExist() {
+        assertThrows(CommandNotFoundException.class, () -> auditReadPlatformService.retrieveAuditEntry(AUDIT_ID + 100));
+    }
+
+    @Test
+    void retrievesAFilteredSortedPageAndTheTotal() {
+        final AuditRequest request = new AuditRequest();
+        request.setEntityName("OFFI");
+        request.setMakerDateTimeFrom("2026-01-10");
+        request.setMakerDateTimeTo("2026-01-10");
+        final PaginationParameters parameters = PaginationParameters.builder().paged(true).orderBy("id").sortOrder("ASC").limit(1).offset(1)
+                .build();
+
+        final Page<AuditData> page = auditReadPlatformService.retrievePaginatedAuditEntries(request, false, parameters);
+
+        assertEquals(2, page.getTotalFilteredRecords());
+        assertEquals(List.of(SECOND_AUDIT_ID), page.getPageItems().stream().map(AuditData::getId).toList());
+        assertEquals("UPDATE", page.getPageItems().get(0).getActionName());
+        assertEquals("Head Office", page.getPageItems().get(0).getOfficeName());
+    }
+
+    @Test
+    void preservesEscapedUnderscoresInEntityNamePatterns() {
+        jdbcTemplate.update("update m_portfolio_command_source set entity_name = ? where id = ?", "TEST_OFFICE", AUDIT_ID);
+        jdbcTemplate.update("update m_portfolio_command_source set entity_name = ? where id = ?", "TESTXOFFICE", SECOND_AUDIT_ID);
+        final AuditRequest request = new AuditRequest();
+        final PaginationParameters parameters = PaginationParameters.builder().paged(true).build();
+
+        request.setEntityName("TEST_O");
+        assertEquals(2, auditReadPlatformService.retrievePaginatedAuditEntries(request, false, parameters).getTotalFilteredRecords());
+        request.setEntityName("TEST\\_O");
+        final Page<AuditData> literal = auditReadPlatformService.retrievePaginatedAuditEntries(request, false, parameters);
+        assertEquals(1, literal.getTotalFilteredRecords());
+        assertEquals(List.of(AUDIT_ID), literal.getPageItems().stream().map(AuditData::getId).toList());
+    }
+
+    @Test
+    void countsTheSameSnapshotWhenAnotherConnectionCommitsAfterThePageRead() {
+        final AuditRequest request = new AuditRequest();
+        request.setEntityName("SNAPSHOT");
+        jdbcTemplate.update("update m_portfolio_command_source set entity_name = 'SNAPSHOT' where id = ?", AUDIT_ID);
+        final TransactionTemplate writer = new TransactionTemplate(jdbcTransactionManager);
+        writer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        doAnswer(invocation -> {
+            writer.executeWithoutResult(status -> insertAudit(THIRD_AUDIT_ID, "CREATE", "SNAPSHOT", "2026-01-10 05:00:00"));
+            return invocation.callRealMethod();
+        }).when(queryFactory).select(Wildcard.count);
+
+        final Page<AuditData> page = auditReadPlatformService.retrievePaginatedAuditEntries(request, false,
+                PaginationParameters.builder().paged(true).limit(1).offset(1).build());
+        assertEquals(List.of(), page.getPageItems());
+        assertEquals(1, page.getTotalFilteredRecords());
+        assertEquals(2, jdbcTemplate.queryForObject("select count(*) from m_portfolio_command_source where entity_name = 'SNAPSHOT'",
+                Integer.class));
+    }
+}

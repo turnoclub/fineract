@@ -26,19 +26,24 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.fineract.commands.domain.CommandWrapper;
 import org.apache.fineract.commands.service.CommandWrapperBuilder;
 import org.apache.fineract.commands.service.PortfolioCommandSourceWritePlatformService;
 import org.apache.fineract.infrastructure.bulkimport.constants.TemplatePopulateImportConstants;
 import org.apache.fineract.infrastructure.bulkimport.constants.TransactionConstants;
 import org.apache.fineract.infrastructure.bulkimport.data.Count;
+import org.apache.fineract.infrastructure.bulkimport.data.GlobalEntityType;
+import org.apache.fineract.infrastructure.bulkimport.importhandler.BulkImportTemplateLayout;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandler;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandlerUtils;
+import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandlerUtils.MandatoryColumn;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.helper.DateSerializer;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.helper.SavingsAccountTransactionEnumValueSerialiser;
 import org.apache.fineract.infrastructure.core.serialization.GoogleGsonSerializerHelper;
 import org.apache.fineract.portfolio.savings.data.SavingsAccountTransactionData;
 import org.apache.fineract.portfolio.savings.data.SavingsAccountTransactionEnumData;
+import org.apache.fineract.portfolio.savings.domain.SavingsAccountRepositoryWrapper;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.IndexedColors;
 import org.apache.poi.ss.usermodel.Row;
@@ -60,30 +65,39 @@ public class SavingsTransactionImportHandler implements ImportHandler {
     static final String PAYMENT_TYPE_MANDATORY = "Payment Type is mandatory";
     private static final Logger LOG = LoggerFactory.getLogger(SavingsTransactionImportHandler.class);
     private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final SavingsAccountRepositoryWrapper savingsAccountRepositoryWrapper;
 
     @Autowired
-    public SavingsTransactionImportHandler(final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService) {
+    public SavingsTransactionImportHandler(final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService,
+            final SavingsAccountRepositoryWrapper savingsAccountRepositoryWrapper) {
         this.commandsSourceWritePlatformService = commandsSourceWritePlatformService;
+        this.savingsAccountRepositoryWrapper = savingsAccountRepositoryWrapper;
     }
 
     @Override
     public Count process(final Workbook workbook, final String locale, final String dateFormat) {
+        AtomicInteger errorCount = new AtomicInteger();
         Map<Integer, String> rowErrors = new HashMap<>();
-        List<SavingsAccountTransactionData> savingsTransactions = readExcelFile(workbook, locale, dateFormat, rowErrors);
-        return importEntity(workbook, savingsTransactions, dateFormat, locale, rowErrors);
+        List<SavingsAccountTransactionData> savingsTransactions = readExcelFile(workbook, locale, dateFormat, errorCount, rowErrors);
+        return importEntity(workbook, savingsTransactions, dateFormat, locale, errorCount.get(), rowErrors);
     }
 
     private List<SavingsAccountTransactionData> readExcelFile(final Workbook workbook, final String locale, final String dateFormat,
-            final Map<Integer, String> rowErrors) {
+            final AtomicInteger errorCount, final Map<Integer, String> rowErrors) {
         List<SavingsAccountTransactionData> savingsTransactions = new ArrayList<>();
         Sheet savingsTransactionSheet = workbook.getSheet(TemplatePopulateImportConstants.SAVINGS_TRANSACTION_SHEET_NAME);
-        Integer noOfEntries = ImportHandlerUtils.getNumberOfRows(savingsTransactionSheet, TransactionConstants.AMOUNT_COL);
+        Integer noOfEntries = BulkImportTemplateLayout.of(GlobalEntityType.SAVINGS_TRANSACTIONS).countRows(savingsTransactionSheet);
         Long savingsAccountId = null;
         for (int rowIndex = 1; rowIndex <= noOfEntries; rowIndex++) {
             Row row;
             row = savingsTransactionSheet.getRow(rowIndex);
             if (ImportHandlerUtils.isNotImported(row, TransactionConstants.STATUS_COL)) {
-                savingsTransactions.add(readSavingsTransaction(workbook, row, savingsAccountId, locale, dateFormat, rowErrors));
+                try {
+                    savingsTransactions.add(readSavingsTransaction(workbook, row, savingsAccountId, locale, dateFormat, rowErrors));
+                } catch (RuntimeException re) {
+                    ImportHandlerUtils.logReadExcelError(re, savingsTransactionSheet, rowIndex, TransactionConstants.STATUS_COL,
+                            errorCount);
+                }
             }
         }
         return savingsTransactions;
@@ -91,6 +105,14 @@ public class SavingsTransactionImportHandler implements ImportHandler {
 
     private SavingsAccountTransactionData readSavingsTransaction(final Workbook workbook, final Row row, Long savingsAccountId,
             final String locale, final String dateFormat, final Map<Integer, String> rowErrors) {
+        final String missingColumns = ImportHandlerUtils.missingColumnsError(row,
+                new MandatoryColumn(TransactionConstants.SAVINGS_ACCOUNT_NO_COL, "Account No."),
+                new MandatoryColumn(TransactionConstants.TRANSACTION_TYPE_COL, "Transaction Type"),
+                new MandatoryColumn(TransactionConstants.AMOUNT_COL, "Amount"),
+                new MandatoryColumn(TransactionConstants.TRANSACTION_DATE_COL, "Date"));
+        if (missingColumns != null) {
+            rowErrors.putIfAbsent(row.getRowNum(), missingColumns);
+        }
         Long savingsAccountIdCheck = ImportHandlerUtils.readAsLong(TransactionConstants.SAVINGS_ACCOUNT_NO_COL, row);
 
         if (savingsAccountIdCheck != null) {
@@ -104,8 +126,15 @@ public class SavingsTransactionImportHandler implements ImportHandler {
         if (ImportHandlerUtils.readAsDouble(TransactionConstants.AMOUNT_COL, row) != null) {
             amount = BigDecimal.valueOf(ImportHandlerUtils.readAsDouble(TransactionConstants.AMOUNT_COL, row));
         }
+        if (savingsAccountId != null) {
+            final String amountError = ImportHandlerUtils.amountDigitsError(amount,
+                    savingsAccountRepositoryWrapper.findCurrencyDigitsById(savingsAccountId));
+            if (amountError != null) {
+                rowErrors.putIfAbsent(row.getRowNum(), amountError);
+            }
+        }
 
-        LocalDate transactionDate = ImportHandlerUtils.readAsDate(TransactionConstants.TRANSACTION_DATE_COL, row);
+        LocalDate transactionDate = ImportHandlerUtils.readAsDate(TransactionConstants.TRANSACTION_DATE_COL, row, dateFormat, locale);
         String paymentType = ImportHandlerUtils.readAsString(TransactionConstants.PAYMENT_TYPE_COL, row);
         Long paymentTypeId = null;
         if (paymentType == null) {
@@ -130,10 +159,10 @@ public class SavingsTransactionImportHandler implements ImportHandler {
     }
 
     private Count importEntity(final Workbook workbook, final List<SavingsAccountTransactionData> savingsTransactions,
-            final String dateFormat, final String locale, final Map<Integer, String> rowErrors) {
+            final String dateFormat, final String locale, final int readErrorCount, final Map<Integer, String> rowErrors) {
         Sheet savingsTransactionSheet = workbook.getSheet(TemplatePopulateImportConstants.SAVINGS_TRANSACTION_SHEET_NAME);
         int successCount = 0;
-        int errorCount = 0;
+        int errorCount = readErrorCount;
         String errorMessage = "";
         GsonBuilder gsonBuilder = GoogleGsonSerializerHelper.createGsonBuilder();
         gsonBuilder.registerTypeAdapter(LocalDate.class, new DateSerializer(dateFormat, locale));
@@ -145,6 +174,8 @@ public class SavingsTransactionImportHandler implements ImportHandler {
                 if (rowError != null) {
                     throw new IllegalArgumentException(rowError);
                 }
+                SavingsTransactionClientCheck.requireAccountOfClient(savingsTransactionSheet.getRow(transaction.getRowIndex()),
+                        transaction.getSavingsAccountId(), savingsAccountRepositoryWrapper);
                 JsonObject savingsTransactionJsonob = gsonBuilder.create().toJsonTree(transaction).getAsJsonObject();
                 savingsTransactionJsonob.remove(TRANSACTION_TYPE);
                 savingsTransactionJsonob.remove(REVERSED);

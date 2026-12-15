@@ -22,7 +22,6 @@ import com.querydsl.core.Tuple;
 import com.querydsl.sql.SQLQueryFactory;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
@@ -54,20 +53,12 @@ public class ExternalServicesPropertiesReadPlatformServiceImpl implements Extern
 
     private static final class ExternalServiceMapper implements RowMapper<ExternalServicesPropertiesData> {
 
-        List<String> secretAttributes;
-
-        ExternalServiceMapper() {
-            secretAttributes = new ArrayList<>();
-            secretAttributes.add("password");
-            secretAttributes.add("server_key");
-        }
-
         @Override
         public ExternalServicesPropertiesData mapRow(ResultSet rs, @SuppressWarnings("unused") int rowNum) throws SQLException {
             final String name = rs.getString("name");
             String value = rs.getString("value");
-            // Masking the password as we should not send the password back
-            if (name != null && secretAttributes.contains(name)) {
+            // Secrets (passwords, keys, tokens) must not be sent back
+            if (value != null && ExternalServicesSecretProperties.isSecretProperty(name)) {
                 value = StringUtil.maskValue(value);
             }
             return new ExternalServicesPropertiesData().setName(name).setValue(value);
@@ -189,34 +180,27 @@ public class ExternalServicesPropertiesReadPlatformServiceImpl implements Extern
 
     }
 
-    private static final class NotificationDataExtractor implements ResultSetExtractor<NotificationConfigurationData> {
-
-        @Override
-        public NotificationConfigurationData extractData(final ResultSet rs) throws SQLException, DataAccessException {
-            String serverKey = null;
-            String gcmEndPoint = null;
-            String fcmEndPoint = null;
-            while (rs.next()) {
-                if (rs.getString("name").equalsIgnoreCase(ExternalServicesConstants.NOTIFICATION_SERVER_KEY)) {
-                    serverKey = rs.getString("value");
-                } else if (rs.getString("name").equalsIgnoreCase(ExternalServicesConstants.NOTIFICATION_GCM_END_POINT)) {
-                    gcmEndPoint = rs.getString("value");
-                } else if (rs.getString("name").equalsIgnoreCase(ExternalServicesConstants.NOTIFICATION_FCM_END_POINT)) {
-                    fcmEndPoint = rs.getString("value");
-                }
-            }
-            return new NotificationConfigurationData().setServerKey(serverKey).setGcmEndPoint(gcmEndPoint).setFcmEndPoint(fcmEndPoint);
-        }
-    }
-
     @Override
     public NotificationConfigurationData getNotificationConfiguration() {
-        final ResultSetExtractor<NotificationConfigurationData> resultSetExtractor = new NotificationDataExtractor();
-        final String sql = "SELECT esp.name, esp.value FROM c_external_service_properties esp inner join c_external_service es on esp.external_service_id = es.id where es.name = '"
-                + ExternalServicesConstants.NOTIFICATION_SERVICE_NAME + "'";
-        final NotificationConfigurationData notificationConfigurationData = this.jdbcTemplate.query(sql, resultSetExtractor,
-                new Object[] {});
-        return notificationConfigurationData;
+        List<Tuple> rows = queryFactory.select(esp.name, esp.value).from(esp).innerJoin(es).on(esp.externalServiceId.eq(es.id))
+                .where(es.name.eq(ExternalServicesConstants.NOTIFICATION_SERVICE_NAME)).fetch();
+
+        String serverKey = null;
+        String gcmEndPoint = null;
+        String fcmEndPoint = null;
+
+        for (Tuple t : rows) {
+            String name = t.get(esp.name);
+            String value = t.get(esp.value);
+            if (ExternalServicesConstants.NOTIFICATION_SERVER_KEY.equalsIgnoreCase(name)) {
+                serverKey = value;
+            } else if (ExternalServicesConstants.NOTIFICATION_GCM_END_POINT.equalsIgnoreCase(name)) {
+                gcmEndPoint = value;
+            } else if (ExternalServicesConstants.NOTIFICATION_FCM_END_POINT.equalsIgnoreCase(name)) {
+                fcmEndPoint = value;
+            }
+        }
+        return new NotificationConfigurationData().setServerKey(serverKey).setGcmEndPoint(gcmEndPoint).setFcmEndPoint(fcmEndPoint);
     }
 
 }

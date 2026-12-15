@@ -18,15 +18,27 @@
  */
 package org.apache.fineract.portfolio.loanaccount.rescheduleloan.service;
 
-import static org.apache.commons.collections4.CollectionUtils.isNotEmpty;
+import static org.apache.fineract.query.QMClient.mClient;
+import static org.apache.fineract.query.QMCodeValue.mCodeValue;
+import static org.apache.fineract.query.QMLoan.mLoan;
+import static org.apache.fineract.query.QMLoanRescheduleRequest.mLoanRescheduleRequest;
+import static org.apache.fineract.query.QMLoanRescheduleRequestTermVariationsMapping.mLoanRescheduleRequestTermVariationsMapping;
+import static org.apache.fineract.query.QMLoanTermVariations.mLoanTermVariations;
 
+import com.querydsl.core.Tuple;
+import com.querydsl.sql.SQLQuery;
+import com.querydsl.sql.SQLQueryFactory;
 import java.math.BigDecimal;
+import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import lombok.RequiredArgsConstructor;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.fineract.infrastructure.codes.data.CodeValueData;
 import org.apache.fineract.infrastructure.codes.service.CodeValueReadPlatformService;
@@ -39,27 +51,27 @@ import org.apache.fineract.portfolio.loanaccount.rescheduleloan.data.LoanResched
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.data.LoanRescheduleRequestStatusEnumData;
 import org.apache.fineract.portfolio.loanaccount.rescheduleloan.data.LoanRescheduleRequestTimelineData;
 import org.apache.fineract.portfolio.loanproduct.service.LoanEnumerations;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.apache.fineract.query.QMAppuser;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
+@RequiredArgsConstructor
 public class LoanRescheduleRequestReadPlatformServiceImpl implements LoanRescheduleRequestReadPlatformService {
 
     private final JdbcTemplate jdbcTemplate;
     private final LoanRepositoryWrapper loanRepositoryWrapper;
     private static final LoanRescheduleRequestRowMapper LOAN_RESCHEDULE_REQUEST_ROW_MAPPER = new LoanRescheduleRequestRowMapper();
     private final CodeValueReadPlatformService codeValueReadPlatformService;
+    private final SQLQueryFactory queryFactory;
 
-    @Autowired
-    public LoanRescheduleRequestReadPlatformServiceImpl(final JdbcTemplate jdbcTemplate, LoanRepositoryWrapper loanRepositoryWrapper,
-            final CodeValueReadPlatformService codeValueReadPlatformService) {
-        this.jdbcTemplate = jdbcTemplate;
-        this.loanRepositoryWrapper = loanRepositoryWrapper;
-        this.codeValueReadPlatformService = codeValueReadPlatformService;
-    }
+    // m_appuser is joined three times, so each join needs its own alias.
+    private static final QMAppuser SUBMITTED_BY = new QMAppuser("sbu");
+    private static final QMAppuser APPROVED_BY = new QMAppuser("abu");
+    private static final QMAppuser REJECTED_BY = new QMAppuser("rbu");
 
     private static final class LoanRescheduleRequestRowMapper implements RowMapper<LoanRescheduleRequestData> {
 
@@ -186,46 +198,97 @@ public class LoanRescheduleRequestReadPlatformServiceImpl implements LoanResched
 
     }
 
-    private static final class LoanRescheduleRequestRowMapperForBulkApproval implements RowMapper<LoanRescheduleRequestData> {
-
-        private String schema() {
-            final StringBuilder sqlBuilder = new StringBuilder(200);
-
-            sqlBuilder.append("lrr.id as id, lrr.status_enum as statusEnum, lrr.reschedule_from_date as rescheduleFromDate, ");
-            sqlBuilder.append("cv.id as rescheduleReasonCvId, cv.code_value as rescheduleReasonCvValue, ");
-            sqlBuilder.append(
-                    " loan.id as loanId, loan.account_no as loanAccountNumber, client.id as clientId, client.display_name as clientName ");
-            sqlBuilder.append("from m_loan_reschedule_request lrr ");
-            sqlBuilder.append("left join m_loan loan on loan.id = lrr.loan_id ");
-            sqlBuilder.append("left join m_client client on client.id = loan.client_id ");
-            sqlBuilder.append("left join m_code_value cv on cv.id = lrr.reschedule_reason_cv_id ");
-            return sqlBuilder.toString();
-        }
-
-        @Override
-        public LoanRescheduleRequestData mapRow(final ResultSet rs, @SuppressWarnings("unused") final int rowNum) throws SQLException {
-            final Long id = rs.getLong("id");
-            final Long loanId = rs.getLong("loanId");
-            final Integer statusEnumId = JdbcSupport.getInteger(rs, "statusEnum");
-            final LoanRescheduleRequestStatusEnumData statusEnum = LoanRescheduleRequestEnumerations.status(statusEnumId);
-            final String clientName = rs.getString("clientName");
-            final String loanAccountNumber = rs.getString("loanAccountNumber");
-            final Long clientId = rs.getLong("clientId");
-            final LocalDate rescheduleFromDate = JdbcSupport.getLocalDate(rs, "rescheduleFromDate");
-            final Long rescheduleReasonCvId = JdbcSupport.getLong(rs, "rescheduleReasonCvId");
-            final String rescheduleReasonCvValue = rs.getString("rescheduleReasonCvValue");
-            final CodeValueData rescheduleReasonCodeValue = CodeValueData.instance(rescheduleReasonCvId, rescheduleReasonCvValue);
-            return LoanRescheduleRequestData.instance(id, loanId, statusEnum, clientName, loanAccountNumber, clientId, rescheduleFromDate,
-                    rescheduleReasonCodeValue);
-        }
+    @Override
+    @Transactional(readOnly = true)
+    public List<LoanRescheduleRequestData> readLoanRescheduleRequests(final Long loanId) {
+        this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
+        return groupRescheduleRequests(
+                rescheduleRequestQuery(loanId).orderBy(mLoanRescheduleRequest.id.asc(), mLoanTermVariations.id.asc()).fetch());
     }
 
     @Override
-    public List<LoanRescheduleRequestData> readLoanRescheduleRequests(Long loanId) {
+    @Transactional(readOnly = true)
+    public List<LoanRescheduleRequestData> readLoanRescheduleRequests(final Long loanId, final Integer statusEnum) {
         this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
-        final String sql = "select " + LOAN_RESCHEDULE_REQUEST_ROW_MAPPER.schema() + " where lr.loan_id = ?";
+        if (statusEnum == null) {
+            return new ArrayList<>();
+        }
+        return new ArrayList<>(
+                groupRescheduleRequests(rescheduleRequestQuery(loanId).where(mLoanRescheduleRequest.statusEnum.eq(statusEnum)).fetch()));
+    }
 
-        return this.jdbcTemplate.query(sql, LOAN_RESCHEDULE_REQUEST_ROW_MAPPER, loanId); // NOSONAR
+    private SQLQuery<Tuple> rescheduleRequestQuery(final Long loanId) {
+        return queryFactory
+                .select(mLoanRescheduleRequest.id, mLoanRescheduleRequest.loanId, mLoanRescheduleRequest.statusEnum, mClient.displayName,
+                        mClient.id, mLoan.accountNo, mLoanRescheduleRequest.rescheduleFromInstallment,
+                        mLoanRescheduleRequest.rescheduleFromDate, mLoanRescheduleRequest.recalculateInterest,
+                        mLoanRescheduleRequest.rescheduleReasonCvId, mCodeValue.codeValue, mLoanRescheduleRequest.rescheduleReasonComment,
+                        mLoanRescheduleRequest.submittedOnDate, SUBMITTED_BY.username, SUBMITTED_BY.firstname, SUBMITTED_BY.lastname,
+                        mLoanRescheduleRequest.approvedOnDate, APPROVED_BY.username, APPROVED_BY.firstname, APPROVED_BY.lastname,
+                        mLoanRescheduleRequest.rejectedOnDate, REJECTED_BY.username, REJECTED_BY.firstname, REJECTED_BY.lastname,
+                        mLoanTermVariations.id, mLoanTermVariations.termType, mLoanTermVariations.applicableDate,
+                        mLoanTermVariations.decimalValue, mLoanTermVariations.dateValue, mLoanTermVariations.isSpecificToInstallment) //
+                .from(mLoanRescheduleRequest) //
+                .leftJoin(mCodeValue).on(mCodeValue.id.eq(mLoanRescheduleRequest.rescheduleReasonCvId)) //
+                .leftJoin(SUBMITTED_BY).on(SUBMITTED_BY.id.eq(mLoanRescheduleRequest.submittedByUserId)) //
+                .leftJoin(APPROVED_BY).on(APPROVED_BY.id.eq(mLoanRescheduleRequest.approvedByUserId)) //
+                .leftJoin(REJECTED_BY).on(REJECTED_BY.id.eq(mLoanRescheduleRequest.rejectedByUserId)) //
+                .leftJoin(mLoan).on(mLoan.id.eq(mLoanRescheduleRequest.loanId)) //
+                .leftJoin(mClient).on(mClient.id.eq(mLoan.clientId)) //
+                .innerJoin(mLoanRescheduleRequestTermVariationsMapping)
+                .on(mLoanRescheduleRequestTermVariationsMapping.loanRescheduleRequestId.eq(mLoanRescheduleRequest.id)) //
+                .innerJoin(mLoanTermVariations)
+                .on(mLoanTermVariations.id.eq(mLoanRescheduleRequestTermVariationsMapping.loanTermVariationsId)
+                        .and(mLoanTermVariations.parentId.isNull())) //
+                .where(mLoanRescheduleRequest.loanId.eq(loanId));
+    }
+
+    private static List<LoanRescheduleRequestData> groupRescheduleRequests(final List<Tuple> rows) {
+        // The join returns one row per term variation, so group the rows by reschedule request id.
+        final Map<Long, List<Tuple>> rowsByRequestId = new LinkedHashMap<>();
+        for (final Tuple row : rows) {
+            rowsByRequestId.computeIfAbsent(row.get(mLoanRescheduleRequest.id), id -> new ArrayList<>()).add(row);
+        }
+        return rowsByRequestId.values().stream().map(LoanRescheduleRequestReadPlatformServiceImpl::mapRescheduleRequestWithTermVariations)
+                .toList();
+    }
+
+    private static LoanRescheduleRequestData mapRescheduleRequestWithTermVariations(final List<Tuple> requestRows) {
+        final Tuple row = requestRows.get(0);
+        final Integer reasonId = row.get(mLoanRescheduleRequest.rescheduleReasonCvId);
+        final CodeValueData reason = CodeValueData.instance(reasonId == null ? null : reasonId.longValue(), row.get(mCodeValue.codeValue));
+        final LoanRescheduleRequestTimelineData timeline = new LoanRescheduleRequestTimelineData(
+                toLocalDate(row.get(mLoanRescheduleRequest.submittedOnDate)), row.get(SUBMITTED_BY.username),
+                row.get(SUBMITTED_BY.firstname), row.get(SUBMITTED_BY.lastname),
+                toLocalDate(row.get(mLoanRescheduleRequest.approvedOnDate)), row.get(APPROVED_BY.username), row.get(APPROVED_BY.firstname),
+                row.get(APPROVED_BY.lastname), toLocalDate(row.get(mLoanRescheduleRequest.rejectedOnDate)), row.get(REJECTED_BY.username),
+                row.get(REJECTED_BY.firstname), row.get(REJECTED_BY.lastname));
+
+        final Collection<LoanTermVariationsData> termVariations = new ArrayList<>();
+        for (final Tuple variationRow : requestRows) {
+            final Integer termType = variationRow.get(mLoanTermVariations.termType);
+            termVariations.add(new LoanTermVariationsData(zeroIfNull(variationRow.get(mLoanTermVariations.id)),
+                    LoanEnumerations.loanVariationType(termType == null ? 0 : termType),
+                    toLocalDate(variationRow.get(mLoanTermVariations.applicableDate)), variationRow.get(mLoanTermVariations.decimalValue),
+                    toLocalDate(variationRow.get(mLoanTermVariations.dateValue)),
+                    Boolean.TRUE.equals(variationRow.get(mLoanTermVariations.isSpecificToInstallment))));
+        }
+
+        // Keep the old ResultSet defaults: getLong gives 0 and getBoolean gives false for NULL.
+        return LoanRescheduleRequestData.instance(row.get(mLoanRescheduleRequest.id), zeroIfNull(row.get(mLoanRescheduleRequest.loanId)),
+                LoanRescheduleRequestEnumerations.status(row.get(mLoanRescheduleRequest.statusEnum)),
+                row.get(mLoanRescheduleRequest.rescheduleFromInstallment), toLocalDate(row.get(mLoanRescheduleRequest.rescheduleFromDate)),
+                reason, row.get(mLoanRescheduleRequest.rescheduleReasonComment), timeline, row.get(mClient.displayName),
+                row.get(mLoan.accountNo), zeroIfNull(row.get(mClient.id)),
+                Boolean.TRUE.equals(row.get(mLoanRescheduleRequest.recalculateInterest)), null, termVariations);
+    }
+
+    private static Long zeroIfNull(final Long value) {
+        return value == null ? 0L : value;
+    }
+
+    private static LocalDate toLocalDate(final Date date) {
+        return date == null ? null : date.toLocalDate();
     }
 
     @Override
@@ -240,13 +303,6 @@ public class LoanRescheduleRequestReadPlatformServiceImpl implements LoanResched
         catch (final EmptyResultDataAccessException e) {
             return null;
         }
-    }
-
-    @Override
-    public List<LoanRescheduleRequestData> readLoanRescheduleRequests(Long loanId, Integer statusEnum) {
-        this.loanRepositoryWrapper.findOneWithNotFoundDetection(loanId);
-        final String sql = "select " + LOAN_RESCHEDULE_REQUEST_ROW_MAPPER.schema() + " where lr.loan_id = ?" + " and lr.status_enum = ?";
-        return this.jdbcTemplate.query(sql, LOAN_RESCHEDULE_REQUEST_ROW_MAPPER, loanId, statusEnum); // NOSONAR
     }
 
     @Override
@@ -273,11 +329,15 @@ public class LoanRescheduleRequestReadPlatformServiceImpl implements LoanResched
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<LoanRescheduleRequestData> retrieveAllRescheduleRequests(String command, Long loanId) {
-        LoanRescheduleRequestRowMapperForBulkApproval loanRescheduleRequestRowMapperForBulkApproval = new LoanRescheduleRequestRowMapperForBulkApproval();
-        String sql = "select " + loanRescheduleRequestRowMapperForBulkApproval.schema();
-        List<String> extraFilters = new ArrayList<>();
-        List<Object> extraParams = new ArrayList<>();
+        final SQLQuery<Tuple> query = queryFactory
+                .select(mLoanRescheduleRequest.id, mLoanRescheduleRequest.statusEnum, mLoanRescheduleRequest.rescheduleFromDate,
+                        mCodeValue.id, mCodeValue.codeValue, mLoan.id, mLoan.accountNo, mClient.id, mClient.displayName) //
+                .from(mLoanRescheduleRequest) //
+                .leftJoin(mLoan).on(mLoan.id.eq(mLoanRescheduleRequest.loanId)) //
+                .leftJoin(mClient).on(mClient.id.eq(mLoan.clientId)) //
+                .leftJoin(mCodeValue).on(mCodeValue.id.eq(mLoanRescheduleRequest.rescheduleReasonCvId));
 
         if (!StringUtils.isEmpty(command) && !command.equalsIgnoreCase(RescheduleLoansApiConstants.allCommandParamName)) {
             int statusParam = 100;
@@ -287,18 +347,27 @@ public class LoanRescheduleRequestReadPlatformServiceImpl implements LoanResched
                 statusParam = 300;
             }
 
-            extraFilters.add("lrr.status_enum = ?");
-            extraParams.add(statusParam);
+            query.where(mLoanRescheduleRequest.statusEnum.eq(statusParam));
         }
 
         if (loanId != null) {
-            extraFilters.add("loan.id = ?");
-            extraParams.add(loanId);
+            query.where(mLoan.id.eq(loanId));
         }
 
-        if (isNotEmpty(extraFilters)) {
-            sql += " where " + String.join(" AND ", extraFilters);
-        }
-        return jdbcTemplate.query(sql, loanRescheduleRequestRowMapperForBulkApproval, extraParams.toArray()); // NOSONAR
+        return query.fetch().stream().map(LoanRescheduleRequestReadPlatformServiceImpl::mapRescheduleRequest).toList();
+    }
+
+    private static LoanRescheduleRequestData mapRescheduleRequest(final Tuple row) {
+        final Date rescheduleFromDate = row.get(mLoanRescheduleRequest.rescheduleFromDate);
+        final Integer reasonId = row.get(mCodeValue.id);
+        final CodeValueData reason = CodeValueData.instance(reasonId == null ? null : reasonId.longValue(), row.get(mCodeValue.codeValue));
+        final Long loanId = row.get(mLoan.id);
+        final Long clientId = row.get(mClient.id);
+
+        // Preserve ResultSet.getLong's zero value for missing rows in the left joins.
+        return LoanRescheduleRequestData.instance(row.get(mLoanRescheduleRequest.id), loanId == null ? 0L : loanId,
+                LoanRescheduleRequestEnumerations.status(row.get(mLoanRescheduleRequest.statusEnum)), row.get(mClient.displayName),
+                row.get(mLoan.accountNo), clientId == null ? 0L : clientId,
+                rescheduleFromDate == null ? null : rescheduleFromDate.toLocalDate(), reason);
     }
 }

@@ -23,6 +23,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.Getter;
 import org.apache.fineract.infrastructure.core.jersey.serializer.legacy.JsonLocalDateArrayFormat;
 import org.apache.fineract.infrastructure.core.service.DateUtils;
@@ -168,7 +169,7 @@ public class SavingsAccountSummaryData implements Serializable {
             Money overdraftInterestTotal = Money.of(currency, this.totalOverdraftInterestDerived);
             this.totalDeposits = wrapper.calculateTotalDeposits(currency, savingsAccountTransactions);
             this.totalWithdrawals = wrapper.calculateTotalWithdrawals(currency, savingsAccountTransactions);
-            final HashMap<String, Money> map = updateRunningBalanceAndPivotDate(true, savingsAccountTransactions, interestTotal,
+            final Map<String, Money> map = updateRunningBalanceAndPivotDate(true, savingsAccountTransactions, interestTotal,
                     overdraftInterestTotal, withHoldTaxTotal);
             interestTotal = map.get("interestTotal");
             withHoldTaxTotal = map.get("withHoldTax");
@@ -180,9 +181,16 @@ public class SavingsAccountSummaryData implements Serializable {
             this.totalInterestPosted = interestTotal.getAmountDefaultedToNullIfZero();
             this.totalWithholdTax = withHoldTaxTotal.getAmountDefaultedToNullIfZero();
             this.totalOverdraftInterestDerived = overdraftInterestTotal.getAmountDefaultedToNullIfZero();
+            // Charges paid after the pivot date reduce the balance like withdrawals do.
+            // On transaction data every charge deduction (withdrawal fee, annual fee and
+            // pay charge, fee or penalty) counts as a withdrawal fee, so that one total
+            // covers them all. Only the balance is derived from it: the fee totals are
+            // kept up to date when each charge is paid.
+            final BigDecimal chargesPaid = wrapper.calculateTotalWithdrawalFees(currency, savingsAccountTransactions);
             this.accountBalance = getRunningBalanceOnPivotDate();
             this.accountBalance = Money.of(currency, this.accountBalance).plus(Money.of(currency, this.totalDeposits)).plus(deltaInterest)
-                    .minus(this.totalWithdrawals).minus(deltaWithholdTax).minus(deltaOverdraftInterestDerived).getAmount();
+                    .minus(this.totalWithdrawals).minus(chargesPaid).minus(deltaWithholdTax).minus(deltaOverdraftInterestDerived)
+                    .getAmount();
         }
     }
 
@@ -200,7 +208,7 @@ public class SavingsAccountSummaryData implements Serializable {
     }
 
     @SuppressWarnings("unchecked")
-    private HashMap<String, Money> updateRunningBalanceAndPivotDate(final boolean backdatedTxnsAllowedTill,
+    private Map<String, Money> updateRunningBalanceAndPivotDate(final boolean backdatedTxnsAllowedTill,
             final List<SavingsAccountTransactionData> savingsAccountTransactions, Money interestTotal, Money overdraftInterestTotal,
             Money withHoldTaxTotal) {
         boolean isUpdated = false;

@@ -133,6 +133,10 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
     @Column(name = "charge_refund_charge_type", length = 1, unique = true)
     private String chargeRefundChargeType;
 
+    // A foreclosure is booked as a repayment; the progressive processor needs to tell it apart when it replays the loan
+    @Column(name = "is_foreclosure", nullable = false)
+    private boolean foreclosure;
+
     @OneToMany(cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.LAZY, mappedBy = "loanTransaction")
     private Set<LoanCollateralManagement> loanCollateralManagementSet = new HashSet<>();
 
@@ -155,6 +159,11 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "classification_cv_id")
     private CodeValue classification;
+
+    // Fee refund decision of a Merchant issued refund / Payout refund: null follows the loan's supportedFeeRefundTypes
+    @Setter
+    @Column(name = "fee_refund_calculation")
+    private Boolean feeRefundCalculation;
 
     protected LoanTransaction() {}
 
@@ -214,6 +223,11 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
 
     public static LoanTransaction feeRefund(final Loan loan, final BigDecimal amount, final LocalDate date, final ExternalId externalId) {
         return new LoanTransaction(loan, loan.getOffice(), LoanTransactionType.FEE_REFUND, null, amount, date, externalId);
+    }
+
+    public static LoanTransaction feeRefund(final Loan loan, final BigDecimal amount, final LocalDate date,
+            final PaymentDetail paymentDetail, final ExternalId externalId) {
+        return new LoanTransaction(loan, loan.getOffice(), LoanTransactionType.FEE_REFUND, paymentDetail, amount, date, externalId);
     }
 
     public static LoanTransaction chargeAdjustment(final Loan loan, final BigDecimal amount, final LocalDate transactionDate,
@@ -332,6 +346,8 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
             newTransaction.setLoanReAmortizationParameter(loanTransaction.getLoanReAmortizationParameter().getCopy(newTransaction));
         }
         newTransaction.setClassification(loanTransaction.getClassification());
+        newTransaction.setFeeRefundCalculation(loanTransaction.getFeeRefundCalculation());
+        newTransaction.foreclosure = loanTransaction.foreclosure;
         return newTransaction;
     }
 
@@ -396,6 +412,34 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
             case INTEREST -> new LoanTransaction(loan, loan.getOffice(), LoanTransactionType.BUY_DOWN_FEE_AMORTIZATION_ADJUSTMENT,
                     transactionDate, amount.getAmount(), null, amount.getAmount(), null, null, null, false, null, externalId);
         };
+    }
+
+    public static LoanTransaction deferredCharge(final Loan loan, final Money amount, final LocalDate transactionDate,
+            final ExternalId externalId) {
+        final BigDecimal deferredChargeAmount = amount.getAmount();
+        return new LoanTransaction(loan, loan.getOffice(), LoanTransactionType.DEFERRED_CHARGE, transactionDate, deferredChargeAmount, null,
+                null, deferredChargeAmount, null, null, false, null, externalId);
+    }
+
+    public static LoanTransaction deferredChargeAmortization(final Loan loan, final LocalDate transactionDate, final BigDecimal feePortion,
+            final BigDecimal interestPortion, final ExternalId externalId) {
+        return deferredChargeAmortizationTransaction(loan, LoanTransactionType.DEFERRED_CHARGE_AMORTIZATION, transactionDate, feePortion,
+                interestPortion, externalId);
+    }
+
+    public static LoanTransaction deferredChargeAmortizationAdjustment(final Loan loan, final LocalDate transactionDate,
+            final BigDecimal feePortion, final BigDecimal interestPortion, final ExternalId externalId) {
+        return deferredChargeAmortizationTransaction(loan, LoanTransactionType.DEFERRED_CHARGE_AMORTIZATION_ADJUSTMENT, transactionDate,
+                feePortion, interestPortion, externalId);
+    }
+
+    private static LoanTransaction deferredChargeAmortizationTransaction(final Loan loan, final LoanTransactionType type,
+            final LocalDate transactionDate, final BigDecimal feePortion, final BigDecimal interestPortion, final ExternalId externalId) {
+        final BigDecimal fee = MathUtil.zeroToNull(feePortion);
+        final BigDecimal interest = MathUtil.zeroToNull(interestPortion);
+        final BigDecimal amount = MathUtil.nullToZero(MathUtil.add(fee, interest));
+        return new LoanTransaction(loan, loan.getOffice(), type, transactionDate, amount, null, interest, fee, null, null, false, null,
+                externalId);
     }
 
     public LoanTransaction copyTransactionPropertiesAndMappings() {
@@ -811,6 +855,18 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
         return getTypeOf().isReAge() && isNotReversed();
     }
 
+    /**
+     * Whether this transaction was made after the saved transaction: on a later date, or on the same date and saved
+     * after it. A transaction that is not saved yet is the latest.
+     */
+    public boolean isMadeAfter(final LoanTransaction savedTransaction) {
+        final int byDate = DateUtils.compare(getTransactionDate(), savedTransaction.getTransactionDate());
+        if (byDate != 0) {
+            return byDate > 0;
+        }
+        return getId() == null || getId() > savedTransaction.getId();
+    }
+
     public boolean isReAmortize() {
         return getTypeOf().isReAmortize() && isNotReversed();
     }
@@ -861,7 +917,7 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
 
     public boolean isAmortizationRelated() {
         return isCapitalizedIncomeAmortization() || isCapitalizedIncomeAmortizationAdjustment() || isBuyDownFeeAmortization()
-                || isBuyDownFeeAmortizationAdjustment();
+                || isBuyDownFeeAmortizationAdjustment() || isDeferredChargeAmortization() || isDeferredChargeAmortizationAdjustment();
     }
 
     public boolean isWaiveCharge() {
@@ -883,7 +939,9 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
                 || type == LoanTransactionType.CAPITALIZED_INCOME_AMORTIZATION || type == LoanTransactionType.CONTRACT_TERMINATION
                 || type == LoanTransactionType.CAPITALIZED_INCOME_AMORTIZATION_ADJUSTMENT || type == LoanTransactionType.BUY_DOWN_FEE
                 || type == LoanTransactionType.BUY_DOWN_FEE_ADJUSTMENT || type == LoanTransactionType.BUY_DOWN_FEE_AMORTIZATION
-                || type == LoanTransactionType.BUY_DOWN_FEE_AMORTIZATION_ADJUSTMENT || type == LoanTransactionType.LOAN_WITHDRAWAL);
+                || type == LoanTransactionType.BUY_DOWN_FEE_AMORTIZATION_ADJUSTMENT || type == LoanTransactionType.LOAN_WITHDRAWAL
+                || type == LoanTransactionType.DEFERRED_CHARGE || type == LoanTransactionType.DEFERRED_CHARGE_AMORTIZATION
+                || type == LoanTransactionType.DEFERRED_CHARGE_AMORTIZATION_ADJUSTMENT);
     }
 
     public void updateOutstandingLoanBalance(BigDecimal outstandingLoanBalance) {
@@ -900,6 +958,14 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
 
     public void manuallyAdjustedOrReversed() {
         this.manuallyAdjustedOrReversed = true;
+    }
+
+    public void markAsForeclosure() {
+        this.foreclosure = true;
+    }
+
+    public boolean isForeclosure() {
+        return this.foreclosure;
     }
 
     public void updateLoanTransactionToRepaymentScheduleMappings(final Collection<LoanTransactionToRepaymentScheduleMapping> mappings) {
@@ -985,8 +1051,16 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
     }
 
     public Boolean isAllowTypeTransactionAtTheTimeOfLastUndo() {
-        return isNotReversed()
-                && (isDisbursement() || isAccrualActivity() || isRepaymentAtDisbursement() || isRepayment() || isDownPayment());
+        // Deferred-charge amortization is intentionally omitted: one combined amortization transaction per loan per day
+        // must not be blanket-reversed on undo last tranche (that would reverse income for charges that stay on the
+        // loan). Undo of amortization / allocation mappings belongs with COB amortization processing.
+        return isNotReversed() && (isDisbursement() || isAccrualActivity() || isRepaymentAtDisbursement() || isDownPayment());
+    }
+
+    /** A waiver or charge payment of a tranche disbursement charge or down payment fee of the tranche. */
+    public boolean isWaiverOrPaymentOfChargeOfTranche(final LoanDisbursementDetails tranche) {
+        return (isChargesWaiver() || isChargePayment()) && getLoanChargesPaid().stream().map(LoanChargePaidBy::getLoanCharge)
+                .anyMatch(charge -> charge.isTrancheDisbursementChargeOf(tranche) || charge.isDownPaymentFeeOf(tranche));
     }
 
     public Money getOutstandingLoanBalanceMoney(final MonetaryCurrency currency) {
@@ -1093,5 +1167,17 @@ public class LoanTransaction extends AbstractAuditableWithUTCDateTimeCustom<Long
 
     public boolean isBuyDownFeeAmortizationAdjustment() {
         return LoanTransactionType.BUY_DOWN_FEE_AMORTIZATION_ADJUSTMENT.equals(this.typeOf);
+    }
+
+    public boolean isDeferredCharge() {
+        return LoanTransactionType.DEFERRED_CHARGE.equals(getTypeOf()) && isNotReversed();
+    }
+
+    public boolean isDeferredChargeAmortization() {
+        return LoanTransactionType.DEFERRED_CHARGE_AMORTIZATION.equals(getTypeOf()) && isNotReversed();
+    }
+
+    public boolean isDeferredChargeAmortizationAdjustment() {
+        return LoanTransactionType.DEFERRED_CHARGE_AMORTIZATION_ADJUSTMENT.equals(getTypeOf()) && isNotReversed();
     }
 }

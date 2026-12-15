@@ -36,7 +36,6 @@ import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -81,6 +80,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -94,6 +94,7 @@ class AccrualWithDeferredRevenueAmortizationAccountingProcessorForWorkingCapital
     private static final Long TXN_ID = 200L;
     private static final String CURRENCY_CODE = "USD";
     private static final int WORKING_CAPITAL_LOAN_ENTITY_TYPE = PortfolioProductType.WORKING_CAPITAL_LOAN.getValue();
+    private static final int HALF_UP_ROUNDING_MODE = 4;
 
     @Mock
     private AccountingProcessorHelper helper;
@@ -166,7 +167,7 @@ class AccrualWithDeferredRevenueAmortizationAccountingProcessorForWorkingCapital
     @BeforeEach
     void setUp() {
         ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Asia/Kolkata", null));
-        MoneyHelper.initializeTenantRoundingMode("default", RoundingMode.HALF_UP.ordinal());
+        MoneyHelper.initializeTenantRoundingMode("default", HALF_UP_ROUNDING_MODE);
         ThreadLocalContextUtil.setBusinessDates(new HashMap<>(
                 Map.of(BusinessDateType.BUSINESS_DATE, LocalDate.of(2026, 5, 1), BusinessDateType.COB_DATE, LocalDate.of(2026, 4, 30))));
 
@@ -420,6 +421,45 @@ class AccrualWithDeferredRevenueAmortizationAccountingProcessorForWorkingCapital
                 eq(TXN_ID), any(), eq(new BigDecimal("50")), isNull());
         verify(helper).createCreditJournalEntryForWorkingCapitalLoan(eq(office), eq(CURRENCY_CODE), eq(fundSourceGLAccount), eq(LOAN_ID),
                 eq(TXN_ID), any(), eq(new BigDecimal("50")), isNull());
+    }
+
+    @Test
+    void testChargebackCreditsFundSourceAndDebitsOverpaymentAndPortfolio() {
+        stubAllGLAccounts();
+        when(txn.getTypeOf()).thenReturn(LoanTransactionType.CHARGEBACK);
+        when(txn.getTransactionAmount()).thenReturn(new BigDecimal("120"));
+        when(allocation.getPrincipalPortion()).thenReturn(new BigDecimal("70"));
+        when(allocation.getOverpaymentPortion()).thenReturn(new BigDecimal("50"));
+
+        processor.postJournalEntries(loan, txn, allocation, false);
+
+        verify(helper).createDebitJournalEntryForWorkingCapitalLoan(eq(office), eq(CURRENCY_CODE), eq(overpaymentGLAccount), eq(LOAN_ID),
+                eq(TXN_ID), any(), eq(new BigDecimal("50")), isNull());
+        verify(helper).createDebitJournalEntryForWorkingCapitalLoan(eq(office), eq(CURRENCY_CODE), eq(loanPortfolioGLAccount), eq(LOAN_ID),
+                eq(TXN_ID), any(), eq(new BigDecimal("70")), isNull());
+        verify(helper).createCreditJournalEntryForWorkingCapitalLoan(eq(office), eq(CURRENCY_CODE), eq(fundSourceGLAccount), eq(LOAN_ID),
+                eq(TXN_ID), any(), eq(new BigDecimal("120")), isNull());
+    }
+
+    @ParameterizedTest(name = "fraud={0}")
+    @ValueSource(booleans = { false, true })
+    void testChargebackOnChargedOffLoanExpensesThePrincipal(final boolean isFraud) {
+        stubAllGLAccounts();
+        when(loan.isFraud()).thenReturn(isFraud);
+        when(txn.getTypeOf()).thenReturn(LoanTransactionType.CHARGEBACK);
+        when(txn.getTransactionAmount()).thenReturn(new BigDecimal("120"));
+        when(allocation.getPrincipalPortion()).thenReturn(new BigDecimal("120"));
+        when(allocation.getOverpaymentPortion()).thenReturn(BigDecimal.ZERO);
+
+        processor.postJournalEntries(loan, txn, allocation, true);
+
+        final GLAccount expenseAccount = isFraud ? chargeOffFraudExpenseGLAccount : chargeOffExpenseGLAccount;
+        verify(helper).createDebitJournalEntryForWorkingCapitalLoan(eq(office), eq(CURRENCY_CODE), eq(expenseAccount), eq(LOAN_ID),
+                eq(TXN_ID), any(), eq(new BigDecimal("120")), isNull());
+        verify(helper, never()).createDebitJournalEntryForWorkingCapitalLoan(any(), any(), eq(loanPortfolioGLAccount), anyLong(), anyLong(),
+                any(), any(), any());
+        verify(helper).createCreditJournalEntryForWorkingCapitalLoan(eq(office), eq(CURRENCY_CODE), eq(fundSourceGLAccount), eq(LOAN_ID),
+                eq(TXN_ID), any(), eq(new BigDecimal("120")), isNull());
     }
 
     // Identity on purpose: tells the new reversal entries from the original ones, and the GL account mocks apart
@@ -737,8 +777,10 @@ class AccrualWithDeferredRevenueAmortizationAccountingProcessorForWorkingCapital
                 Arguments.of(LoanTransactionType.CHARGE_ADJUSTMENT, true, false),
                 Arguments.of(LoanTransactionType.CREDIT_BALANCE_REFUND, false, false),
                 Arguments.of(LoanTransactionType.CREDIT_BALANCE_REFUND, true, false),
-                Arguments.of(LoanTransactionType.ACCRUAL, false, false), Arguments.of(LoanTransactionType.ACCRUAL, true, false),
-                Arguments.of(LoanTransactionType.CHARGE_OFF, true, false), Arguments.of(LoanTransactionType.CHARGE_OFF, true, true));
+                Arguments.of(LoanTransactionType.CHARGEBACK, false, false), Arguments.of(LoanTransactionType.CHARGEBACK, true, false),
+                Arguments.of(LoanTransactionType.CHARGEBACK, true, true), Arguments.of(LoanTransactionType.ACCRUAL, false, false),
+                Arguments.of(LoanTransactionType.ACCRUAL, true, false), Arguments.of(LoanTransactionType.CHARGE_OFF, true, false),
+                Arguments.of(LoanTransactionType.CHARGE_OFF, true, true));
     }
 
     /**
@@ -799,7 +841,7 @@ class AccrualWithDeferredRevenueAmortizationAccountingProcessorForWorkingCapital
         if (type == LoanTransactionType.CHARGE_ADJUSTMENT) {
             mockChargeAdjustmentRelation(false);
         }
-        if (type == LoanTransactionType.CREDIT_BALANCE_REFUND) {
+        if (type == LoanTransactionType.CREDIT_BALANCE_REFUND || type == LoanTransactionType.CHARGEBACK) {
             // A refund debits only the overpayment and principal legs, and credits the fund source with their total.
             lenient().when(allocation.getPrincipalPortion()).thenReturn(new BigDecimal("500"));
             lenient().when(allocation.getOverpaymentPortion()).thenReturn(new BigDecimal("60"));

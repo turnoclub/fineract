@@ -35,7 +35,6 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.List;
@@ -83,6 +82,7 @@ import org.mockito.quality.Strictness;
 class WorkingCapitalLoanBreachScheduleServiceImplTest {
 
     private static final Long LOAN_ID = 1L;
+    private static final int HALF_UP_ROUNDING_MODE = 4;
     private static final NearBreachParameters NEAR_BREACH_PARAMETERS = new NearBreachParameters(BigDecimal.valueOf(33), 3,
             WorkingCapitalLoanPeriodFrequencyType.DAYS, 0, List.of(), List.of());
 
@@ -126,7 +126,7 @@ class WorkingCapitalLoanBreachScheduleServiceImplTest {
     void setUp() {
         originalTenant = ThreadLocalContextUtil.getTenant();
         ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "UTC", null));
-        MoneyHelper.initializeTenantRoundingMode("default", RoundingMode.HALF_UP.ordinal());
+        MoneyHelper.initializeTenantRoundingMode("default", HALF_UP_ROUNDING_MODE);
         ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BUSINESS_DATE, LocalDate.of(2026, 6, 1))));
         underTest = new WorkingCapitalLoanBreachScheduleServiceImpl(repository, mapper, loanRepository, breachActionRepository,
                 nearBreachActionRepository, transactionRepository, balanceRepository, businessEventNotifierService,
@@ -451,8 +451,8 @@ class WorkingCapitalLoanBreachScheduleServiceImplTest {
         final WorkingCapitalLoanBreachSchedule splitPeriod = period(1, LocalDate.of(2026, 5, 25), LocalDate.of(2026, 5, 28), 4);
         splitPeriod.setNearBreach(true);
         final WorkingCapitalLoanBreachSchedule openedPeriod = period(2, LocalDate.of(2026, 5, 29), LocalDate.of(2026, 6, 7), 10);
-        when(repository.findByLoanIdOrderByPeriodNumberAsc(LOAN_ID)).thenReturn(List.of(splitPeriod, openedPeriod),
-                List.of(splitPeriod, openedPeriod), List.of(splitPeriod));
+        when(repository.findByLoanIdOrderByPeriodNumberAsc(LOAN_ID)).thenReturn(List.of(splitPeriod, openedPeriod))
+                .thenReturn(List.of(splitPeriod, openedPeriod)).thenReturn(List.of(splitPeriod));
         when(transactionRepository.fetchTransactionDateAndAmount(anyLong(), any())).thenReturn(List.of());
         givenNearBreachResolvesTo(splitPeriod, Boolean.TRUE);
 

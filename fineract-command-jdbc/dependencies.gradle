@@ -43,6 +43,10 @@ dependencies {
     annotationProcessor 'org.mapstruct:mapstruct-processor'
 
     testImplementation 'org.springframework.boot:spring-boot-liquibase'
+    // @Retry is an AspectJ aspect, so without this the annotations read as present and do nothing; the application
+    // that uses this module brings it, and the retry tests need it here to exercise the real behaviour
+    testImplementation 'org.aspectj:aspectjweaver'
+
     testImplementation(project(path: ':fineract-command-test'))
     testImplementation ('org.springframework.boot:spring-boot-starter-test') {
         exclude group: 'com.jayway.jsonpath', module: 'json-path'
@@ -51,14 +55,11 @@ dependencies {
         exclude group: 'javax.activation'
         exclude group: 'org.skyscreamer'
     }
-    testRuntimeOnly(
-            'org.mariadb.jdbc:mariadb-java-client',
-            'com.mysql:mysql-connector-j',
-            )
-    testImplementation (
-            'org.testcontainers:junit-jupiter',
+    testImplementation(
+            'org.testcontainers:testcontainers',
+            'org.testcontainers:jdbc',
             'org.testcontainers:postgresql',
-            'org.testcontainers:mariadb',
             'org.testcontainers:mysql',
+            'org.testcontainers:mariadb',
             )
 }

@@ -46,6 +46,7 @@ import org.apache.fineract.client.models.PostSavingsAccountsResponse;
 import org.apache.fineract.client.models.PostTaxesComponentsRequest;
 import org.apache.fineract.client.models.PostTaxesGroupRequest;
 import org.apache.fineract.client.models.PostTaxesGroupTaxComponents;
+import org.apache.fineract.client.models.PutRecurringDepositAccountsAccountIdRequest;
 import org.apache.fineract.integrationtests.client.feign.FeignDepositTestBase;
 import org.apache.fineract.integrationtests.client.feign.modules.DepositInterestCalculator;
 import org.apache.fineract.integrationtests.client.feign.modules.DepositRequestBuilders;
@@ -120,13 +121,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -137,7 +138,7 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         Integer daysInMonth = todaysDate.getActualMaximum(Calendar.DATE);
         todaysDate.add(Calendar.DATE, daysInMonth - currentDate + 1);
         final String INTEREST_POSTED_DATE = dateFormat.format(todaysDate.getTime());
-        final String CLOSED_ON_DATE = dateFormat.format(Calendar.getInstance().getTime());
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getCalendarOfTenant(TimeZone.getDefault()).getTime());
 
         Long clientId = clientHelper.createClient();
         Assertions.assertNotNull(clientId);
@@ -187,6 +188,71 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         BigDecimal maturityAmount = recurringDepositHelper.getAccount(recurringDepositAccountId).getMaturityAmount();
         journalEntryHelper.checkJournalEntryForAssetAccount(assetAccount, CLOSED_ON_DATE, credit(assetAccount, maturityAmount));
         journalEntryHelper.checkJournalEntryForLiabilityAccount(liabilityAccount, CLOSED_ON_DATE, debit(liabilityAccount, maturityAmount));
+        journalEntryHelper.checkExactJournalEntriesForAccount(assetAccount, CLOSED_ON_DATE, credit(assetAccount, maturityAmount));
+    }
+
+    @Test
+    public void testRecurringDepositAccountWithClosureTypeWithdrawal() {
+        final Account assetAccount = accountHelper.createAssetAccount();
+        final Account incomeAccount = accountHelper.createIncomeAccount();
+        final Account expenseAccount = accountHelper.createExpenseAccount();
+        final Account liabilityAccount = accountHelper.createLiabilityAccount();
+
+        // the deposit period is 14 months (see DepositRequestBuilders#recurringDepositAccount), so activating the
+        // account 20 months ago lets the maturity job mature it before closure is attempted
+        DateTimeFormatter dateFormat = new DateTimeFormatterBuilder().appendPattern("dd MMMM yyyy").toFormatter(Locale.US);
+        LocalDate activationDate = Utils.getLocalDateOfTenant().minusMonths(20);
+        final String VALID_FROM = dateFormat.format(activationDate.minusMonths(3));
+        final String VALID_TO = dateFormat.format(activationDate.plusYears(10));
+        final String SUBMITTED_ON_DATE = dateFormat.format(activationDate);
+        final String APPROVED_ON_DATE = dateFormat.format(activationDate);
+        final String ACTIVATION_DATE = dateFormat.format(activationDate);
+        final String expectedFirstDepositOnDate = dateFormat.format(activationDate);
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getLocalDateOfTenant());
+
+        Long clientId = clientHelper.createClient();
+        Assertions.assertNotNull(clientId);
+
+        Long recurringDepositProductId = createRecurringDepositProduct(VALID_FROM, VALID_TO, CASH_BASED, assetAccount, liabilityAccount,
+                incomeAccount, expenseAccount);
+        Assertions.assertNotNull(recurringDepositProductId);
+
+        Long recurringDepositAccountId = applyForRecurringDepositApplication(clientId, recurringDepositProductId, SUBMITTED_ON_DATE,
+                WHOLE_TERM, expectedFirstDepositOnDate);
+        Assertions.assertNotNull(recurringDepositAccountId);
+
+        DepositTestValidators.verifyRecurringDepositIsPending(statusOf(recurringDepositAccountId));
+
+        recurringDepositHelper.approve(recurringDepositAccountId, APPROVED_ON_DATE);
+        DepositTestValidators.verifyRecurringDepositIsApproved(statusOf(recurringDepositAccountId));
+
+        recurringDepositHelper.activate(recurringDepositAccountId, ACTIVATION_DATE);
+        DepositTestValidators.verifyRecurringDepositIsActive(statusOf(recurringDepositAccountId));
+
+        BigDecimal depositAmount = recurringDepositHelper.getAccount(recurringDepositAccountId).getMandatoryRecommendedDepositAmount();
+
+        Assertions.assertNotNull(
+                recurringDepositHelper.deposit(recurringDepositAccountId, expectedFirstDepositOnDate, depositAmount).getResourceId());
+
+        journalEntryHelper.checkJournalEntryForAssetAccount(assetAccount, expectedFirstDepositOnDate, debit(assetAccount, depositAmount));
+        journalEntryHelper.checkJournalEntryForLiabilityAccount(liabilityAccount, expectedFirstDepositOnDate,
+                credit(liabilityAccount, depositAmount));
+
+        // run the maturity job so the account is MATURED before close is attempted, exercising the regular
+        // (non-premature) RD closure path
+        schedulerHelper.executeAndAwaitJob("Update Deposit Accounts Maturity details");
+        DepositTestValidators.verifyRecurringDepositAccountIsMatured(statusOf(recurringDepositAccountId));
+
+        BigDecimal payoutAmount = recurringDepositHelper.getSummary(recurringDepositAccountId).getAccountBalance();
+
+        Assertions.assertNotNull(recurringDepositHelper
+                .close(recurringDepositAccountId, CLOSED_ON_DATE, CLOSURE_TYPE_WITHDRAW_DEPOSIT, null).getResourceId());
+
+        DepositTestValidators.verifyRecurringDepositAccountIsClosed(statusOf(recurringDepositAccountId));
+
+        journalEntryHelper.checkJournalEntryForAssetAccount(assetAccount, CLOSED_ON_DATE, credit(assetAccount, payoutAmount));
+        journalEntryHelper.checkJournalEntryForLiabilityAccount(liabilityAccount, CLOSED_ON_DATE, debit(liabilityAccount, payoutAmount));
+        journalEntryHelper.checkExactJournalEntriesForAccount(assetAccount, CLOSED_ON_DATE, credit(assetAccount, payoutAmount));
     }
 
     /***
@@ -213,13 +279,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -230,7 +296,7 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         Integer daysInMonth = todaysDate.getActualMaximum(Calendar.DATE);
         todaysDate.add(Calendar.DATE, daysInMonth - currentDate + 1);
         final String INTEREST_POSTED_DATE = dateFormat.format(todaysDate.getTime());
-        final String CLOSED_ON_DATE = dateFormat.format(Calendar.getInstance().getTime());
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getCalendarOfTenant(TimeZone.getDefault()).getTime());
 
         Long clientId = clientHelper.createClient();
         Assertions.assertNotNull(clientId);
@@ -390,13 +456,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -407,7 +473,7 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         Integer daysInMonth = todaysDate.getActualMaximum(Calendar.DATE);
         todaysDate.add(Calendar.DATE, daysInMonth - currentDate + 1);
         final String INTEREST_POSTED_DATE = dateFormat.format(todaysDate.getTime());
-        final String CLOSED_ON_DATE = dateFormat.format(Calendar.getInstance().getTime());
+        final String CLOSED_ON_DATE = dateFormat.format(Utils.getCalendarOfTenant(TimeZone.getDefault()).getTime());
 
         Long clientId = clientHelper.createClient();
         Assertions.assertNotNull(clientId);
@@ -457,13 +523,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
     public void testRecurringDepositAccountUpdation() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         String submittedOnDate = dateFormat.format(todaysDate.getTime());
         final String expectedFirstDepositOnDate = dateFormat.format(todaysDate.getTime());
@@ -491,16 +557,47 @@ public class RecurringDepositTest extends FeignDepositTestBase {
     }
 
     @Test
-    public void testRecurringDepositAccountUndoApproval() {
+    public void testRecurringDepositAccountUpdateWithoutRecurringFrequencyKeepsIt() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
+        todaysDate.add(Calendar.MONTH, -1);
+        final String submittedOnDate = dateFormat.format(todaysDate.getTime());
+
+        Long clientId = clientHelper.createClient();
+        Long recurringDepositProductId = createRecurringDepositProduct(VALID_FROM, VALID_TO, NONE);
+        Long recurringDepositAccountId = recurringDepositHelper.submitApplication(DepositRequestBuilders
+                .recurringDepositAccount(clientId, recurringDepositProductId, submittedOnDate, submittedOnDate, WHOLE_TERM)
+                .recurringFrequency(2)).getSavingsId();
+
+        // Only the deposit amount: the deposit frequency is not sent
+        final BigDecimal newDepositAmount = new BigDecimal("3000");
+        recurringDepositHelper.updateApplication(recurringDepositAccountId, new PutRecurringDepositAccountsAccountIdRequest()
+                .locale(SavingsTestData.LOCALE).mandatoryRecommendedDepositAmount(newDepositAmount));
+
+        var account = recurringDepositHelper.getAccount(recurringDepositAccountId);
+        assertEquals(0, newDepositAmount.compareTo(account.getMandatoryRecommendedDepositAmount()));
+        assertEquals(2, account.getRecurringFrequency());
+        assertEquals(SavingsTestData.PeriodFrequencyType.MONTHS, account.getRecurringFrequencyType().getId().intValue());
+    }
+
+    @Test
+    public void testRecurringDepositAccountUndoApproval() {
+        DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
+
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
+        todaysDate.add(Calendar.MONTH, -3);
+        final String VALID_FROM = dateFormat.format(todaysDate.getTime());
+        todaysDate.add(Calendar.YEAR, 10);
+        final String VALID_TO = dateFormat.format(todaysDate.getTime());
+
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -529,13 +626,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
     public void testRecurringDepositAccountRejectedAndClosed() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String REJECTED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -562,13 +659,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
     public void testRecurringDepositAccountWithdrawnByClientAndClosed() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String WITHDRAWN_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -595,13 +692,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
     public void testRecurringDepositAccountIsDeleted() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String expectedFirstDepositOnDate = dateFormat.format(todaysDate.getTime());
@@ -630,13 +727,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
 
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -709,13 +806,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -832,13 +929,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar chartDate = Calendar.getInstance();
+        Calendar chartDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         chartDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(chartDate.getTime());
         chartDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(chartDate.getTime());
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         Integer currentDate = Integer.valueOf(currentDateFormat.format(todaysDate.getTime()));
         todaysDate.add(Calendar.DATE, -(currentDate - 1));
@@ -860,7 +957,7 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         DateFormat currentMonthFormat = new SimpleDateFormat("MM");
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.YEAR, -1);
         Integer currentMonth = Integer.valueOf(currentMonthFormat.format(todaysDate.getTime()));
         todaysDate.add(Calendar.MONTH, 12 - currentMonth);
@@ -935,13 +1032,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
         DateFormat currentDateFormat = new SimpleDateFormat("dd");
 
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());
@@ -988,7 +1085,7 @@ public class RecurringDepositTest extends FeignDepositTestBase {
                 .subtract(preClosurePenalInterestRate);
         double interestPerDay = interestRate.doubleValue() / 100 / daysInYear;
 
-        Calendar calendar = Calendar.getInstance();
+        Calendar calendar = Utils.getCalendarOfTenant(TimeZone.getDefault());
         calendar.add(Calendar.MONTH, -1);
         Integer currentDate = Integer.valueOf(currentDateFormat.format(calendar.getTime()));
         Integer daysInMonth = calendar.getActualMaximum(Calendar.DATE) - currentDate + 1;
@@ -1336,13 +1433,13 @@ public class RecurringDepositTest extends FeignDepositTestBase {
     @Test
     public void testRecurringDepositAccountWithRateChartOverriddenEndToEnd() {
         DateFormat dateFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.US);
-        Calendar todaysDate = Calendar.getInstance();
+        Calendar todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -3);
         final String VALID_FROM = dateFormat.format(todaysDate.getTime());
         todaysDate.add(Calendar.YEAR, 10);
         final String VALID_TO = dateFormat.format(todaysDate.getTime());
 
-        todaysDate = Calendar.getInstance();
+        todaysDate = Utils.getCalendarOfTenant(TimeZone.getDefault());
         todaysDate.add(Calendar.MONTH, -1);
         final String SUBMITTED_ON_DATE = dateFormat.format(todaysDate.getTime());
         final String APPROVED_ON_DATE = dateFormat.format(todaysDate.getTime());

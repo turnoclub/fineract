@@ -164,7 +164,7 @@ public final class ProgressiveEMICalculator implements EMICalculator {
             final List<RepaymentScheduleInstallmentData> installments) {
         final MathContext mc = scheduleModel.mc();
         final CurrencyData currency = scheduleModel.loanProductRelatedDetail().getCurrencyData();
-        final Map<RepaymentPeriod, PaidAmounts> paidAmountsByPeriod = new IdentityHashMap<>();
+        final IdentityHashMap<RepaymentPeriod, PaidAmounts> paidAmountsByPeriod = new IdentityHashMap<>();
         for (final RepaymentScheduleInstallmentData installment : installments) {
             if (installment.isDownPayment() || installment.isAdditional()) {
                 continue;
@@ -1790,11 +1790,6 @@ public final class ProgressiveEMICalculator implements EMICalculator {
 
     /**
      * Calculate Period fractions part based on how much year has in the period
-     *
-     * @param scheduleModel
-     * @param interestPeriodFromDate
-     * @param interestPeriodDueDate
-     * @return
      */
     public BigDecimal calculatePeriodFractions(ProgressiveLoanInterestScheduleModel scheduleModel, final LocalDate interestPeriodFromDate,
             final LocalDate interestPeriodDueDate, MathContext mc) {
@@ -1819,10 +1814,6 @@ public final class ProgressiveEMICalculator implements EMICalculator {
     /**
      * Determines the last date of the year for interest calculation depending on the
      * isInterestRecognitionOnDisbursementDate flag.
-     *
-     * @param scheduleModel
-     * @param year
-     * @return
      */
     private LocalDate getFractionPeriodDueDateForEndOfYear(ProgressiveLoanInterestScheduleModel scheduleModel, int year) {
         if (scheduleModel.loanProductRelatedDetail().isInterestRecognitionOnDisbursementDate()) {
@@ -1834,15 +1825,6 @@ public final class ProgressiveEMICalculator implements EMICalculator {
 
     /**
      * Calculate Rate Factor based on Repayment Frequency Type
-     *
-     * @param interestRate
-     * @param repaymentFrequency
-     * @param repaymentEvery
-     * @param daysInMonth
-     * @param daysInYear
-     * @param actualDaysInPeriod
-     * @param calculatedDaysInPeriod
-     * @return
      */
     private BigDecimal calculateRateFactorPerPeriodBasedOnRepaymentFrequency(final BigDecimal interestRate,
             final PeriodFrequencyType repaymentFrequency, final BigDecimal repaymentEvery, final BigDecimal daysInMonth,
@@ -1959,7 +1941,39 @@ public final class ProgressiveEMICalculator implements EMICalculator {
             // Only rewrite EMI for periods inside the slice being recalculated. Periods before the slice keep
             // whatever principal they already have (e.g. after re-amortization); the grace sticker follows that.
             if (!period.getDueDate().isBefore(sliceFirstDueDate)) {
-                final Money interestOnlyEmi = period.getDueInterest();
+                // Due interest is already limited by the installment just solved. A grace row has to bill the
+                // interest this period accrued, including when that is more than the solved installment, or the
+                // difference is unrecognized and pushed onto a later repayment. The solved installment may still
+                // be charging principal on earlier rows in this slice, so refresh this row's balance from the
+                // previous row after that row's installment has been raised, then bill the uncapped interest.
+                period.getInterestPeriods().forEach(InterestPeriod::updateOutstandingLoanBalance);
+                if (period.isInterestPaymentGrace()) {
+                    // Interest-payment grace defers this row's accrual to the next row as unrecognized interest.
+                    // getDueInterest() is the interest already paid, which is zero at origination. Billing the
+                    // calculated accrual would make principal due equal that accrual, and the next row would bill
+                    // the same interest again.
+                    final Money deferredInstallment = period.getDueInterest();
+                    period.setEmi(deferredInstallment);
+                    period.setOriginalEmi(deferredInstallment);
+                    period.setPrincipalPaymentGrace(true);
+                    return;
+                }
+                final MathContext mc = scheduleModel.mc();
+                // A row is fully paid when emi + credited + future unrecognized interest == total paid, so the
+                // installment cannot fall below total paid − credited − future unrecognized interest. Leaving the
+                // last term out holds the installment too high by exactly that leftover. getTotalPaidAmount() is
+                // paid principal + paid interest. negativeToZero covers a leftover larger than the net paid amount.
+                final Money paidFloor = MathUtil.negativeToZero(period.getTotalPaidAmount().minus(period.getTotalCreditedAmount(), mc)
+                        .minus(period.getFutureUnrecognizedInterest(), mc));
+                // Calculated due interest already includes future unrecognized interest, and the effective
+                // installment (emi + credited + future unrecognized interest) adds that leftover again. Putting
+                // the whole calculated figure into the installment makes the difference principal due. Keep the
+                // leftover beside the installment. The floor still subtracts it, so money paid toward the leftover
+                // does not hold the installment up. Due interest is left as it is: a row is fully paid only when
+                // emi + credited + the full leftover equals total paid.
+                final Money interestInsideInstallment = MathUtil
+                        .negativeToZero(period.getCalculatedDueInterest().minus(period.getFutureUnrecognizedInterest(), mc));
+                final Money interestOnlyEmi = MathUtil.max(interestInsideInstallment, paidFloor, true);
                 period.setEmi(interestOnlyEmi);
                 period.setOriginalEmi(interestOnlyEmi);
                 period.setPrincipalPaymentGrace(true);
@@ -2291,9 +2305,6 @@ public final class ProgressiveEMICalculator implements EMICalculator {
      * To calculate the function value for each period, we are going to use the next formula:
      *
      * fn = 1 + fnValueFrom * rateFactorEnd
-     *
-     * @param previousFnValue
-     * @param currentRateFactor
      *
      */
     BigDecimal fnValue(final BigDecimal previousFnValue, final BigDecimal currentRateFactor, final MathContext mc) {

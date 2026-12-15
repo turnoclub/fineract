@@ -21,6 +21,8 @@ package org.apache.fineract.portfolio.savings.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.Assertions.entry;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -36,6 +38,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.MonthDay;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -52,6 +55,8 @@ import org.apache.fineract.infrastructure.core.domain.ExternalId;
 import org.apache.fineract.infrastructure.core.domain.FineractPlatformTenant;
 import org.apache.fineract.infrastructure.core.exception.ErrorHandler;
 import org.apache.fineract.infrastructure.core.exception.GeneralPlatformDomainRuleException;
+import org.apache.fineract.infrastructure.core.exception.PlatformServiceUnavailableException;
+import org.apache.fineract.infrastructure.core.serialization.FromJsonHelper;
 import org.apache.fineract.infrastructure.core.service.ExternalIdFactory;
 import org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil;
 import org.apache.fineract.infrastructure.dataqueries.service.EntityDatatableChecksWritePlatformService;
@@ -67,7 +72,11 @@ import org.apache.fineract.organisation.workingdays.domain.WorkingDaysRepository
 import org.apache.fineract.portfolio.account.domain.StandingInstructionRepository;
 import org.apache.fineract.portfolio.account.service.AccountAssociationsReadPlatformService;
 import org.apache.fineract.portfolio.account.service.AccountTransfersReadPlatformService;
+import org.apache.fineract.portfolio.charge.domain.Charge;
+import org.apache.fineract.portfolio.charge.domain.ChargeCalculationType;
 import org.apache.fineract.portfolio.charge.domain.ChargeRepositoryWrapper;
+import org.apache.fineract.portfolio.charge.domain.ChargeTimeType;
+import org.apache.fineract.portfolio.client.domain.ClientTransactionRepository;
 import org.apache.fineract.portfolio.note.domain.NoteRepository;
 import org.apache.fineract.portfolio.paymentdetail.service.PaymentDetailWritePlatformService;
 import org.apache.fineract.portfolio.savings.SavingsAccountTransactionType;
@@ -86,6 +95,9 @@ import org.apache.fineract.portfolio.savings.domain.SavingsAccountRepositoryWrap
 import org.apache.fineract.portfolio.savings.domain.SavingsAccountTransaction;
 import org.apache.fineract.portfolio.savings.domain.SavingsAccountTransactionRepository;
 import org.apache.fineract.portfolio.savings.exception.InsufficientAccountBalanceException;
+import org.apache.fineract.portfolio.savings.exception.SavingsAccountBlockedException;
+import org.apache.fineract.portfolio.savings.exception.SavingsAccountCreditsBlockedException;
+import org.apache.fineract.portfolio.savings.exception.SavingsAccountDebitsBlockedException;
 import org.apache.fineract.portfolio.savings.exception.SavingsAccountTransactionNotFoundException;
 import org.apache.fineract.useradministration.domain.AppUser;
 import org.apache.fineract.useradministration.domain.AppUserRepositoryWrapper;
@@ -173,6 +185,8 @@ class SavingsAccountWritePlatformServiceJpaRepositoryImplTest {
     private ExternalIdFactory externalIdFactory;
     @Mock
     private ErrorHandler errorHandler;
+    @Mock
+    private ClientTransactionRepository clientTransactionRepository;
 
     @InjectMocks
     private SavingsAccountWritePlatformServiceJpaRepositoryImpl service;
@@ -242,6 +256,30 @@ class SavingsAccountWritePlatformServiceJpaRepositoryImplTest {
         when(charge.getDueDate()).thenReturn(dueDate);
         when(charge.amoutOutstanding()).thenReturn(outstanding);
         return charge;
+    }
+
+    @Test
+    void bulkReversalOfFeeRejectsLinkedFundingWithdrawal() {
+        Long savingsId = 1L;
+        Long feeId = 2L;
+        Long withdrawalId = 3L;
+        JsonCommand command = mock(JsonCommand.class);
+        SavingsAccount account = mock(SavingsAccount.class);
+        SavingsAccountTransaction fee = mock(SavingsAccountTransaction.class);
+        SavingsAccountTransaction withdrawal = mock(SavingsAccountTransaction.class);
+        when(command.booleanPrimitiveValueOfParameterNamed("isBulk")).thenReturn(true);
+        when(savingAccountAssembler.assembleFromInUserScope(savingsId, false)).thenReturn(account);
+        when(savingsAccountTransactionRepository.findOneByIdAndSavingsAccountId(feeId, savingsId)).thenReturn(fee);
+        when(account.allowModify()).thenReturn(true);
+        when(fee.getId()).thenReturn(feeId);
+        when(fee.getRefNo()).thenReturn("funding-reference");
+        when(withdrawal.getId()).thenReturn(withdrawalId);
+        when(savingsAccountTransactionRepository.findByRefNo("funding-reference")).thenReturn(List.of(fee, withdrawal));
+        when(clientTransactionRepository.existsByFundingSavingsTransactionId(withdrawalId)).thenReturn(true);
+
+        assertThatThrownBy(() -> service.reverseTransaction(savingsId, feeId, false, command))
+                .isInstanceOf(PlatformServiceUnavailableException.class).hasMessageContaining("update not allowed");
+        verify(savingsAccountDomainService, never()).handleReversal(any(), any(), anyBoolean());
     }
 
     @Test
@@ -625,6 +663,56 @@ class SavingsAccountWritePlatformServiceJpaRepositoryImplTest {
 
         // Then
         assertThat(result.getTransactionId()).isEqualTo(expectedTransactionId.toString());
+        verify(savingsAccount).validateForAccountBlock();
+        verify(savingsAccount).validateForDebitBlock();
+    }
+
+    @Test
+    void payCharge_debitBlockedAccount_isRefusedBeforeAnythingIsPaid() {
+        final SavingsAccount savingsAccount = accountRefusingPayCharge();
+        doThrow(new SavingsAccountDebitsBlockedException(1L)).when(savingsAccount).validateForDebitBlock();
+
+        assertThatThrownBy(() -> service.payCharge(1L, 2L, payChargeCommand())).isInstanceOf(SavingsAccountDebitsBlockedException.class);
+
+        verify(savingsAccount, never()).payCharge(any(), any(), any(), any(), anyBoolean(), any());
+        verify(savingsAccountTransactionRepository, never()).saveAndFlush(any());
+    }
+
+    @Test
+    void payCharge_fullyBlockedAccount_isRefusedBeforeAnythingIsPaid() {
+        final SavingsAccount savingsAccount = accountRefusingPayCharge();
+        doThrow(new SavingsAccountBlockedException(1L)).when(savingsAccount).validateForAccountBlock();
+
+        assertThatThrownBy(() -> service.payCharge(1L, 2L, payChargeCommand())).isInstanceOf(SavingsAccountBlockedException.class);
+
+        verify(savingsAccount, never()).payCharge(any(), any(), any(), any(), anyBoolean(), any());
+        verify(savingsAccountTransactionRepository, never()).saveAndFlush(any());
+    }
+
+    /**
+     * The blocked sub-status is checked before the balance is read, so only what payCharge touches up to that point
+     * needs stubbing. See FINERACT-3350.
+     */
+    private SavingsAccount accountRefusingPayCharge() {
+        final SavingsAccount savingsAccount = mock(SavingsAccount.class);
+        final Office office = mock(Office.class);
+        when(office.getHierarchy()).thenReturn(".");
+        when(savingsAccount.office()).thenReturn(office);
+
+        final SavingsAccountCharge savingsAccountCharge = mock(SavingsAccountCharge.class);
+        when(savingsAccountCharge.savingsAccount()).thenReturn(savingsAccount);
+        when(savingsAccountChargeRepository.findOneWithNotFoundDetection(2L, 1L)).thenReturn(savingsAccountCharge);
+        return savingsAccount;
+    }
+
+    private JsonCommand payChargeCommand() {
+        final JsonCommand command = mock(JsonCommand.class);
+        when(command.json()).thenReturn("{}");
+        when(command.extractLocale()).thenReturn(java.util.Locale.ENGLISH);
+        when(command.dateFormat()).thenReturn("dd MMMM yyyy");
+        when(command.bigDecimalValueOfParameterNamed("amount")).thenReturn(BigDecimal.TEN);
+        when(command.localDateValueOfParameterNamed("dueAsOfDate")).thenReturn(LocalDate.of(2024, 3, 15));
+        return command;
     }
 
     @Test
@@ -807,5 +895,149 @@ class SavingsAccountWritePlatformServiceJpaRepositoryImplTest {
         assertThat(result).isEqualTo(nextDueDate);
         verify(account, times(1)).payCharge(any(), any(), any(), any(), anyBoolean(), any());
         verify(savingAccountRepositoryWrapper).saveAndFlush(account);
+    }
+
+    @Test
+    void updateSavingsAccountCharge_changedFields_areAppliedAndReportedWithTheirFormatAndLocale() {
+        final SavingsAccountCharge charge = annualFeeCharge();
+
+        final Map<String, Object> changes = service.updateSavingsAccountCharge(charge, chargeUpdateCommand("""
+                {"dueDate": "15 April 2025", "dateFormat": "dd MMMM yyyy", "feeOnMonthDay": "15 April", "monthDayFormat": "dd MMMM",
+                 "amount": 20, "locale": "en"}
+                """));
+
+        assertThat(changes).containsExactly(entry("dueDate", "15 April 2025"), entry("dateFormat", "dd MMMM yyyy"), entry("locale", "en"),
+                entry("feeOnMonthDay", "15 April"), entry("amount", new BigDecimal("20")));
+        assertThat(charge.getDueDate()).isEqualTo(LocalDate.of(2025, 4, 15));
+        assertThat(charge.amount()).isEqualByComparingTo("20");
+    }
+
+    @Test
+    void updateSavingsAccountCharge_amountOnly_reportsAmountAndLocale() {
+        final SavingsAccountCharge charge = annualFeeCharge();
+
+        final Map<String, Object> changes = service.updateSavingsAccountCharge(charge, chargeUpdateCommand("""
+                {"amount": 20, "locale": "en"}
+                """));
+
+        assertThat(changes).containsExactly(entry("amount", new BigDecimal("20")), entry("locale", "en"));
+    }
+
+    @Test
+    void updateSavingsAccountCharge_unchangedValues_reportNoChanges() {
+        final SavingsAccountCharge charge = annualFeeCharge();
+
+        final Map<String, Object> changes = service.updateSavingsAccountCharge(charge, chargeUpdateCommand("""
+                {"feeOnMonthDay": "01 January", "monthDayFormat": "dd MMMM", "amount": 10, "locale": "en"}
+                """));
+
+        assertThat(changes).isEmpty();
+        assertThat(charge.amount()).isEqualByComparingTo("10");
+    }
+
+    private static SavingsAccountCharge annualFeeCharge() {
+        final Charge chargeDefinition = mock(Charge.class);
+        when(chargeDefinition.getChargeTimeType()).thenReturn(ChargeTimeType.ANNUAL_FEE.getValue());
+        when(chargeDefinition.getChargeCalculation()).thenReturn(ChargeCalculationType.FLAT.getValue());
+        return SavingsAccountCharge.createNewWithoutSavingsAccount(chargeDefinition, new BigDecimal("10"), ChargeTimeType.ANNUAL_FEE,
+                ChargeCalculationType.FLAT, null, true, MonthDay.of(1, 1), null);
+    }
+
+    private static JsonCommand chargeUpdateCommand(final String json) {
+        final FromJsonHelper fromJsonHelper = new FromJsonHelper();
+        return JsonCommand.from(json, fromJsonHelper.parse(json), fromJsonHelper, "savingsaccountcharge", 1L, null, null, null, null, 1L,
+                null, null, null, null, null, null, null);
+    }
+
+    /**
+     * Adjusting a withdrawal writes a new withdrawal, so a debit-blocked account must be refused before the original
+     * transaction is undone. The status checks on that path read the status, and the block is a sub-status, so a
+     * blocked account is still active and still passes them. See FINERACT-3388.
+     */
+    @Test
+    void adjustSavingsTransaction_withdrawalOnADebitBlockedAccount_isRefusedBeforeAnythingIsUndone() {
+        final SavingsAccount account = accountUnderAdjustment(false);
+        doThrow(new SavingsAccountDebitsBlockedException(1L)).when(account).validateForDebitBlock();
+
+        assertThatThrownBy(() -> service.adjustSavingsTransaction(1L, 2L, mock(JsonCommand.class)))
+                .isInstanceOf(SavingsAccountDebitsBlockedException.class);
+
+        verify(account, never()).undoTransaction(anyLong());
+        verify(savingAccountRepositoryWrapper, never()).saveAndFlush(any());
+    }
+
+    /**
+     * The credit side of the same gap: adjusting a deposit writes a new deposit, which a credit-blocked account must
+     * not receive.
+     */
+    @Test
+    void adjustSavingsTransaction_depositOnACreditBlockedAccount_isRefusedBeforeAnythingIsUndone() {
+        final SavingsAccount account = accountUnderAdjustment(true);
+        doThrow(new SavingsAccountCreditsBlockedException(1L)).when(account).validateForCreditBlock();
+
+        assertThatThrownBy(() -> service.adjustSavingsTransaction(1L, 2L, mock(JsonCommand.class)))
+                .isInstanceOf(SavingsAccountCreditsBlockedException.class);
+
+        verify(account, never()).undoTransaction(anyLong());
+        verify(savingAccountRepositoryWrapper, never()).saveAndFlush(any());
+    }
+
+    @Test
+    void adjustSavingsTransaction_fullyBlockedAccount_isRefusedBeforeAnythingIsUndone() {
+        final SavingsAccount account = accountUnderAdjustment(false);
+        doThrow(new SavingsAccountBlockedException(1L)).when(account).validateForAccountBlock();
+
+        assertThatThrownBy(() -> service.adjustSavingsTransaction(1L, 2L, mock(JsonCommand.class)))
+                .isInstanceOf(SavingsAccountBlockedException.class);
+
+        verify(account, never()).undoTransaction(anyLong());
+        verify(savingAccountRepositoryWrapper, never()).saveAndFlush(any());
+    }
+
+    /**
+     * Only the direction being written is checked, so a block on the other direction does not refuse the adjustment.
+     * The call is allowed to fail further on — what is pinned here is which guards it consulted.
+     */
+    @Test
+    void adjustSavingsTransaction_checksTheWithdrawalAgainstTheDebitBlockOnly() {
+        final SavingsAccount account = accountUnderAdjustment(false);
+
+        catchThrowable(() -> service.adjustSavingsTransaction(1L, 2L, mock(JsonCommand.class)));
+
+        verify(account).validateForAccountBlock();
+        verify(account).validateForDebitBlock();
+        verify(account, never()).validateForCreditBlock();
+    }
+
+    @Test
+    void adjustSavingsTransaction_checksTheDepositAgainstTheCreditBlockOnly() {
+        final SavingsAccount account = accountUnderAdjustment(true);
+
+        catchThrowable(() -> service.adjustSavingsTransaction(1L, 2L, mock(JsonCommand.class)));
+
+        verify(account).validateForAccountBlock();
+        verify(account).validateForCreditBlock();
+        verify(account, never()).validateForDebitBlock();
+    }
+
+    /**
+     * An active account whose transaction 2 is adjustable: everything adjustSavingsTransaction reads before it reaches
+     * the blocked sub-status, and no more.
+     */
+    private SavingsAccount accountUnderAdjustment(final boolean deposit) {
+        ThreadLocalContextUtil.setTenant(new FineractPlatformTenant(1L, "default", "Default", "Asia/Kolkata", null));
+        ThreadLocalContextUtil.setActionContext(ActionContext.DEFAULT);
+        ThreadLocalContextUtil.setBusinessDates(new HashMap<>(Map.of(BusinessDateType.BUSINESS_DATE, LocalDate.of(2024, 2, 2))));
+
+        final SavingsAccountTransaction transaction = mock(SavingsAccountTransaction.class);
+        when(transaction.isDeposit()).thenReturn(deposit);
+        when(transaction.isWithdrawal()).thenReturn(!deposit);
+        when(savingsAccountTransactionRepository.findOneByIdAndSavingsAccountId(2L, 1L)).thenReturn(transaction);
+
+        final SavingsAccount account = mock(SavingsAccount.class);
+        when(account.isNotActive()).thenReturn(false);
+        when(account.allowModify()).thenReturn(true);
+        when(savingAccountAssembler.assembleFromInUserScope(1L, false)).thenReturn(account);
+        return account;
     }
 }

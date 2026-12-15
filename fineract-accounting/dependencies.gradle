@@ -25,6 +25,7 @@ dependencies {
     // implementation dependencies are directly used (compiled against) in src/main (and src/test)
     //
     implementation(project(path: ':fineract-core'))
+    implementation(project(path: ':fineract-command'))
     implementation(project(path: ':fineract-querydsl'))
     implementation('org.apache.avro:avro')
     implementation(
@@ -33,6 +34,7 @@ dependencies {
 
     implementation(
             'org.springframework.boot:spring-boot-starter-webmvc',
+            'org.springframework.boot:spring-boot-starter-validation',
             'org.springframework.boot:spring-boot-starter-security',
             'org.springframework.boot:spring-boot-starter-batch-jdbc',
             'org.springframework.batch:spring-batch-integration',
@@ -69,6 +71,7 @@ dependencies {
     // testCompile dependencies are ONLY used in src/test, not src/main.
     // Do NOT repeat dependencies which are ALREADY in implementation or runtimeOnly!
     //
+    testImplementation testFixtures(project(':fineract-querydsl'))
     testImplementation( 'io.github.classgraph:classgraph' )
     testImplementation ('org.springframework.boot:spring-boot-starter-test') {
         exclude group: 'com.jayway.jsonpath', module: 'json-path'

@@ -309,4 +309,15 @@
     <include file="parts/0287_add_permissions_for_api_authorization_rules.xml" relativeToChangelogFile="true" />
     <include file="parts/0288_add_is_force_transaction_to_savings_transaction.xml" relativeToChangelogFile="true" />
     <include file="parts/0289_widen_command_source_api_get_url.xml" relativeToChangelogFile="true" />
+    <include file="parts/0290_add_deferred_charge_transaction_types.xml" relativeToChangelogFile="true" />
+    <include file="parts/0291_add_amortization_configuration_to_loan_charge.xml" relativeToChangelogFile="true" />
+    <include file="parts/0292_create_loan_deferred_charge_balance.xml" relativeToChangelogFile="true" />
+    <include file="parts/0293_fix_stretchy_report_sql.xml" relativeToChangelogFile="true" />
+    <include file="parts/0294_add_recalculate_loan_permission.xml" relativeToChangelogFile="true" />
+    <include file="parts/0295_increase_product_short_name_length.xml" relativeToChangelogFile="true" />
+    <include file="parts/0296_add_client_charge_savings_funding.xml" relativeToChangelogFile="true" />
+    <include file="parts/0297_add_loan_loss_provisioning_job_auto_post_configuration.xml" relativeToChangelogFile="true" />
+    <include file="parts/0298_fix_happy_birthday_report_age.xml" relativeToChangelogFile="true" />
+    <include file="parts/0299_add_version_to_command_source.xml" relativeToChangelogFile="true" />
+    <include file="parts/0300_add_deferred_charge_amortization_business_step.xml" relativeToChangelogFile="true" />
 </databaseChangeLog>

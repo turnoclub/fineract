@@ -18,13 +18,16 @@
  */
 package org.apache.fineract.infrastructure.bulkimport.importhandler.client;
 
-import com.google.common.base.Splitter;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Objects;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.AllArgsConstructor;
 import org.apache.fineract.commands.domain.CommandWrapper;
 import org.apache.fineract.commands.service.CommandWrapperBuilder;
@@ -32,15 +35,20 @@ import org.apache.fineract.commands.service.PortfolioCommandSourceWritePlatformS
 import org.apache.fineract.infrastructure.bulkimport.constants.ClientEntityConstants;
 import org.apache.fineract.infrastructure.bulkimport.constants.TemplatePopulateImportConstants;
 import org.apache.fineract.infrastructure.bulkimport.data.Count;
+import org.apache.fineract.infrastructure.bulkimport.data.GlobalEntityType;
+import org.apache.fineract.infrastructure.bulkimport.importhandler.BulkImportTemplateLayout;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandler;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandlerUtils;
+import org.apache.fineract.infrastructure.bulkimport.importhandler.ImportHandlerUtils.MandatoryColumn;
 import org.apache.fineract.infrastructure.bulkimport.importhandler.helper.DateSerializer;
 import org.apache.fineract.infrastructure.core.domain.ExternalId;
 import org.apache.fineract.infrastructure.core.serialization.GoogleGsonSerializerHelper;
 import org.apache.fineract.infrastructure.core.service.ExternalIdFactory;
 import org.apache.fineract.portfolio.address.data.AddressData;
+import org.apache.fineract.portfolio.client.api.ClientApiConstants;
 import org.apache.fineract.portfolio.client.data.ClientData;
 import org.apache.fineract.portfolio.client.data.ClientNonPersonData;
+import org.apache.fineract.portfolio.client.domain.LegalForm;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.IndexedColors;
 import org.apache.poi.ss.usermodel.Row;
@@ -54,87 +62,71 @@ import org.springframework.stereotype.Service;
 @AllArgsConstructor
 public class ClientEntityImportHandler implements ImportHandler {
 
-    public static final String SEPARATOR = "-";
     private static final Logger LOG = LoggerFactory.getLogger(ClientEntityImportHandler.class);
     private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
     private final ExternalIdFactory externalIdFactory;
+    private final ClientDatatableImportService clientDatatableImportService;
 
     @Override
     public Count process(final Workbook workbook, final String locale, final String dateFormat) {
 
-        List<ClientData> clients = readExcelFile(workbook, locale, dateFormat);
-        return importEntity(workbook, clients, dateFormat, locale);
+        AtomicInteger errorCount = new AtomicInteger();
+        Map<Integer, JsonArray> datatables = new HashMap<>();
+        List<ClientData> clients = readExcelFile(workbook, locale, dateFormat, errorCount, datatables);
+        return importEntity(workbook, clients, dateFormat, locale, errorCount.get(), datatables);
     }
 
-    private List<ClientData> readExcelFile(final Workbook workbook, final String locale, final String dateFormat) {
+    private List<ClientData> readExcelFile(final Workbook workbook, final String locale, final String dateFormat,
+            final AtomicInteger errorCount, final Map<Integer, JsonArray> datatables) {
         List<ClientData> clients = new ArrayList<>();
         Sheet clientSheet = workbook.getSheet(TemplatePopulateImportConstants.CLIENT_ENTITY_SHEET_NAME);
-        Integer noOfEntries = ImportHandlerUtils.getNumberOfRows(clientSheet, 0);
+        Integer noOfEntries = BulkImportTemplateLayout.of(GlobalEntityType.CLIENTS_ENTITY).countRows(clientSheet);
+        List<ClientDatatableImportService.Column> datatableColumns = clientDatatableImportService.readHeader(clientSheet,
+                ClientEntityConstants.DATATABLE_START_COL, LegalForm.ENTITY);
         for (int rowIndex = 1; rowIndex <= noOfEntries; rowIndex++) {
             Row row;
             row = clientSheet.getRow(rowIndex);
             if (ImportHandlerUtils.isNotImported(row, ClientEntityConstants.STATUS_COL)) {
-                clients.add(readClient(workbook, row, locale, dateFormat));
+                try {
+                    ClientData client = readClient(workbook, row, locale, dateFormat);
+                    JsonArray clientDatatables = clientDatatableImportService.readDatatables(row, datatableColumns, dateFormat, locale);
+                    clients.add(client);
+                    if (!clientDatatables.isEmpty()) {
+                        datatables.put(client.getRowIndex(), clientDatatables);
+                    }
+                } catch (RuntimeException re) {
+                    ImportHandlerUtils.logReadExcelError(re, clientSheet, rowIndex, ClientEntityConstants.STATUS_COL, errorCount);
+                }
             }
         }
         return clients;
     }
 
     private ClientData readClient(final Workbook workbook, final Row row, final String locale, final String dateFormat) {
+        ImportHandlerUtils.requireColumns(row, new MandatoryColumn(ClientEntityConstants.OFFICE_NAME_COL, "Office"),
+                new MandatoryColumn(ClientEntityConstants.ACTIVE_COL, "Active"));
         Long legalFormId = 2L;
         String name = ImportHandlerUtils.readAsString(ClientEntityConstants.NAME_COL, row);
         String officeName = ImportHandlerUtils.readAsString(ClientEntityConstants.OFFICE_NAME_COL, row);
-        Long officeId = ImportHandlerUtils.getIdByName(workbook.getSheet(TemplatePopulateImportConstants.OFFICE_SHEET_NAME), officeName);
-        if (officeId == 0L) {
-            officeId = null;
-        }
+        Long officeId = ImportHandlerUtils.requireLookupId(
+                ImportHandlerUtils.getIdByName(workbook.getSheet(TemplatePopulateImportConstants.OFFICE_SHEET_NAME), officeName), "Office",
+                officeName);
         String staffName = ImportHandlerUtils.readAsString(ClientEntityConstants.STAFF_NAME_COL, row);
         Long staffId = null;
         if (staffName != null) {
             staffId = ImportHandlerUtils.getIdByName(workbook.getSheet(TemplatePopulateImportConstants.STAFF_SHEET_NAME), staffName);
         }
-        LocalDate incorportionDate = ImportHandlerUtils.readAsDate(ClientEntityConstants.INCOPORATION_DATE_COL, row);
-        LocalDate incorporationTill = ImportHandlerUtils.readAsDate(ClientEntityConstants.INCOPORATION_VALID_TILL_COL, row);
-        String mobileNo = null;
-        if (ImportHandlerUtils.readAsLong(ClientEntityConstants.MOBILE_NO_COL, row) != null) {
-            mobileNo = Objects.requireNonNull(ImportHandlerUtils.readAsLong(ClientEntityConstants.MOBILE_NO_COL, row)).toString();
-        }
+        LocalDate incorportionDate = ImportHandlerUtils.readAsDate(ClientEntityConstants.INCOPORATION_DATE_COL, row, dateFormat, locale);
+        LocalDate incorporationTill = ImportHandlerUtils.readAsDate(ClientEntityConstants.INCOPORATION_VALID_TILL_COL, row, dateFormat,
+                locale);
+        String mobileNo = ImportHandlerUtils.readAsDigits(ClientEntityConstants.MOBILE_NO_COL, row, "Mobile number");
 
-        String clientType = ImportHandlerUtils.readAsString(ClientEntityConstants.CLIENT_TYPE_COL, row);
-        Long clientTypeId = null;
-        if (clientType != null) {
-            List<String> clientTypeAr = Splitter.on(SEPARATOR).splitToList(clientType);
-            if (clientTypeAr.get(1) != null) {
-                clientTypeId = Long.parseLong(clientTypeAr.get(1));
-            }
-        }
-        String clientClassification = ImportHandlerUtils.readAsString(ClientEntityConstants.CLIENT_CLASSIFICATION_COL, row);
-        Long clientClassicationId = null;
-        if (clientClassification != null) {
-            List<String> clientClassificationAr = Splitter.on(SEPARATOR).splitToList(clientClassification);
-            if (clientClassificationAr.get(1) != null) {
-                clientClassicationId = Long.parseLong(clientClassificationAr.get(1));
-            }
-        }
+        Long clientTypeId = ImportHandlerUtils.readDropdownId(ClientEntityConstants.CLIENT_TYPE_COL, row);
+        Long clientClassicationId = ImportHandlerUtils.readDropdownId(ClientEntityConstants.CLIENT_CLASSIFICATION_COL, row);
         String incorporationNo = ImportHandlerUtils.readAsString(ClientEntityConstants.INCOPORATION_NUMBER_COL, row);
 
-        String mainBusinessLine = ImportHandlerUtils.readAsString(ClientEntityConstants.MAIN_BUSINESS_LINE, row);
-        Long mainBusinessId = null;
-        if (mainBusinessLine != null) {
-            List<String> mainBusinessLineAr = Splitter.on(SEPARATOR)
-                    .splitToList(Objects.requireNonNull(ImportHandlerUtils.readAsString(ClientEntityConstants.MAIN_BUSINESS_LINE, row)));
-            if (mainBusinessLineAr.get(1) != null) {
-                mainBusinessId = Long.parseLong(mainBusinessLineAr.get(1));
-            }
-        }
-        String constitution = ImportHandlerUtils.readAsString(ClientEntityConstants.CONSTITUTION_COL, row);
-        Long constitutionId = null;
-        if (constitution != null) {
-            List<String> constitutionAr = Splitter.on(SEPARATOR).splitToList(constitution);
-            if (constitutionAr.get(1) != null) {
-                constitutionId = Long.parseLong(constitutionAr.get(1));
-            }
-        }
+        Long mainBusinessId = ImportHandlerUtils.readDropdownId(ClientEntityConstants.MAIN_BUSINESS_LINE, row);
+        Long constitutionId = ImportHandlerUtils.readDropdownId(ClientEntityConstants.CONSTITUTION_COL, row);
         String remarks = ImportHandlerUtils.readAsString(ClientEntityConstants.REMARKS_COL, row);
 
         ClientNonPersonData clientNonPersonData = ClientNonPersonData.importInstance(incorporationNo, incorporationTill, remarks,
@@ -142,25 +134,20 @@ public class ClientEntityImportHandler implements ImportHandler {
 
         ExternalId externalId = externalIdFactory.create(ImportHandlerUtils.readAsString(ClientEntityConstants.EXTERNAL_ID_COL, row));
 
-        Boolean active = ImportHandlerUtils.readAsBoolean(ClientEntityConstants.ACTIVE_COL, row);
+        Boolean active = ImportHandlerUtils.readAsMandatoryBoolean(ClientEntityConstants.ACTIVE_COL, row, "Active");
 
-        LocalDate submittedOn = ImportHandlerUtils.readAsDate(ClientEntityConstants.SUBMITTED_ON_COL, row);
+        LocalDate submittedOn = ImportHandlerUtils.readAsDate(ClientEntityConstants.SUBMITTED_ON_COL, row, dateFormat, locale);
 
-        LocalDate activationDate = ImportHandlerUtils.readAsDate(ClientEntityConstants.ACTIVATION_DATE_COL, row);
+        LocalDate activationDate = ImportHandlerUtils.readAsDate(ClientEntityConstants.ACTIVATION_DATE_COL, row, dateFormat, locale);
         if (!active) {
             activationDate = submittedOn;
+        } else {
+            ImportHandlerUtils.requireSubmittedOnNotAfterActivation(submittedOn, activationDate);
         }
         AddressData addressDataObj;
         Collection<AddressData> addressList = null;
         if (ImportHandlerUtils.readAsBoolean(ClientEntityConstants.ADDRESS_ENABLED, row)) {
-            String addressType = ImportHandlerUtils.readAsString(ClientEntityConstants.ADDRESS_TYPE_COL, row);
-            Long addressTypeId = null;
-            if (addressType != null) {
-                List<String> addressTypeAr = Splitter.on(SEPARATOR).splitToList(addressType);
-                if (addressTypeAr.get(1) != null) {
-                    addressTypeId = Long.parseLong(addressTypeAr.get(1));
-                }
-            }
+            Long addressTypeId = ImportHandlerUtils.readDropdownId(ClientEntityConstants.ADDRESS_TYPE_COL, row);
             String street = ImportHandlerUtils.readAsString(ClientEntityConstants.STREET_COL, row);
             String addressLine1 = ImportHandlerUtils.readAsString(ClientEntityConstants.ADDRESS_LINE_1_COL, row);
             String addressLine2 = ImportHandlerUtils.readAsString(ClientEntityConstants.ADDRESS_LINE_2_COL, row);
@@ -170,22 +157,8 @@ public class ClientEntityImportHandler implements ImportHandler {
             String postalCode = ImportHandlerUtils.readAsString(ClientEntityConstants.POSTAL_CODE_COL, row);
             Boolean isActiveAddress = ImportHandlerUtils.readAsBoolean(ClientEntityConstants.IS_ACTIVE_ADDRESS_COL, row);
 
-            String stateProvince = ImportHandlerUtils.readAsString(ClientEntityConstants.STATE_PROVINCE_COL, row);
-            Long stateProvinceId = null;
-            if (stateProvince != null) {
-                List<String> stateProvinceAr = Splitter.on(SEPARATOR).splitToList(stateProvince);
-                if (stateProvinceAr.get(1) != null) {
-                    stateProvinceId = Long.parseLong(stateProvinceAr.get(1));
-                }
-            }
-            String country = ImportHandlerUtils.readAsString(ClientEntityConstants.COUNTRY_COL, row);
-            Long countryId = null;
-            if (country != null) {
-                List<String> countryAr = Splitter.on(SEPARATOR).splitToList(country);
-                if (countryAr.get(1) != null) {
-                    countryId = Long.parseLong(countryAr.get(1));
-                }
-            }
+            Long stateProvinceId = ImportHandlerUtils.readDropdownId(ClientEntityConstants.STATE_PROVINCE_COL, row);
+            Long countryId = ImportHandlerUtils.readDropdownId(ClientEntityConstants.COUNTRY_COL, row);
             addressDataObj = new AddressData(addressTypeId, street, addressLine1, addressLine2, addressLine3, city, postalCode,
                     isActiveAddress, stateProvinceId, countryId);
             addressList = new ArrayList<>(List.of(addressDataObj));
@@ -195,11 +168,12 @@ public class ClientEntityImportHandler implements ImportHandler {
                 locale, dateFormat);
     }
 
-    private Count importEntity(final Workbook workbook, final List<ClientData> clients, final String dateFormat, final String locale) {
+    private Count importEntity(final Workbook workbook, final List<ClientData> clients, final String dateFormat, final String locale,
+            final int readErrorCount, final Map<Integer, JsonArray> datatables) {
         Sheet clientSheet = workbook.getSheet(TemplatePopulateImportConstants.CLIENT_ENTITY_SHEET_NAME);
 
         int successCount = 0;
-        int errorCount = 0;
+        int errorCount = readErrorCount;
         String errorMessage;
 
         GsonBuilder gsonBuilder = GoogleGsonSerializerHelper.createGsonBuilder();
@@ -207,10 +181,14 @@ public class ClientEntityImportHandler implements ImportHandler {
 
         for (ClientData client : clients) {
             try {
-                String payload = gsonBuilder.create().toJson(client);
+                JsonObject payload = gsonBuilder.create().toJsonTree(client).getAsJsonObject();
+                JsonArray clientDatatables = datatables.get(client.getRowIndex());
+                if (clientDatatables != null) {
+                    payload.add(ClientApiConstants.datatables, clientDatatables);
+                }
                 final CommandWrapper commandRequest = new CommandWrapperBuilder() //
                         .createClient() //
-                        .withJson(payload) //
+                        .withJson(payload.toString()) //
                         .build(); //
                 commandsSourceWritePlatformService.logCommandSource(commandRequest);
                 successCount++;
