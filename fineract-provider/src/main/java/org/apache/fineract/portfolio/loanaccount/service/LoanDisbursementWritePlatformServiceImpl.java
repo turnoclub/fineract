@@ -113,6 +113,7 @@ import org.apache.fineract.portfolio.loanaccount.exception.ExceedingTrancheCount
 import org.apache.fineract.portfolio.loanaccount.exception.LoanMultiDisbursementException;
 import org.apache.fineract.portfolio.loanaccount.exception.MultiDisbursementDataNotAllowedException;
 import org.apache.fineract.portfolio.loanaccount.exception.MultiDisbursementDataRequiredException;
+import org.apache.fineract.portfolio.loanaccount.loanschedule.service.CutoffFirstRepaymentDateResolver;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanApplicationValidator;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanChargeValidator;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanDownPaymentTransactionValidator;
@@ -176,6 +177,7 @@ public class LoanDisbursementWritePlatformServiceImpl implements LoanDisbursemen
     private final LoanDeferredChargeWritePlatformService loanDeferredChargeWritePlatformService;
     private final StandingInstructionRepository standingInstructionRepository;
     private final LoanDeferredChargeAmortizationProcessingService loanDeferredChargeAmortizationProcessingService;
+    private final CutoffFirstRepaymentDateResolver cutoffFirstRepaymentDateResolver;
 
     @Transactional
     @Override
@@ -234,6 +236,13 @@ public class LoanDisbursementWritePlatformServiceImpl implements LoanDisbursemen
         final LocalDate actualDisbursementDate = command.localDateValueOfParameterNamed("actualDisbursementDate");
         if (!loan.isMultiDisburmentLoan()) {
             loan.setActualDisbursementDate(actualDisbursementDate);
+        }
+
+        // The cutoff rule runs at loan creation using the expected disbursement date. Re-run it with the actual
+        // disbursement date so the first repayment date follows the date the money really went out.
+        final LocalDate cutoffFirstRepaymentDate = cutoffFirstRepaymentDateResolver.resolveOnDisbursement(loan, actualDisbursementDate);
+        if (cutoffFirstRepaymentDate != null) {
+            loan.setExpectedFirstRepaymentOnDate(cutoffFirstRepaymentDate);
         }
 
         // validate actual disbursement date against meeting date

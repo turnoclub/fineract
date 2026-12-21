@@ -82,6 +82,7 @@ import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionRelationR
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionRepository;
 import org.apache.fineract.portfolio.loanaccount.guarantor.service.GuarantorDomainService;
 import org.apache.fineract.portfolio.loanaccount.loanschedule.domain.LoanScheduleGeneratorFactory;
+import org.apache.fineract.portfolio.loanaccount.loanschedule.service.CutoffFirstRepaymentDateResolver;
 import org.apache.fineract.portfolio.loanaccount.loanschedule.service.LoanScheduleAssembler;
 import org.apache.fineract.portfolio.loanaccount.loanschedule.service.LoanScheduleHistoryWritePlatformService;
 import org.apache.fineract.portfolio.loanaccount.mapper.LoanChargeMapper;
@@ -693,7 +694,8 @@ public class LoanAccountConfiguration {
             LoanAccountService loanAccountService, LoanWriteServiceHelper loanWriteServiceHelper, LoanCounterService loanCounterService,
             LoanDeferredChargeWritePlatformService loanDeferredChargeWritePlatformService,
             StandingInstructionRepository standingInstructionRepository,
-            LoanDeferredChargeAmortizationProcessingService loanDeferredChargeAmortizationProcessingService) {
+            LoanDeferredChargeAmortizationProcessingService loanDeferredChargeAmortizationProcessingService,
+            CutoffFirstRepaymentDateResolver cutoffFirstRepaymentDateResolver) {
         return new LoanDisbursementWritePlatformServiceImpl(loanTransactionValidator, loanAccountDomainService, loanTransactionRepository,
                 loanAssembler, calendarInstanceRepository, paymentDetailWritePlatformService, configurationDomainService,
                 accountTransfersWritePlatformService, accountAssociationsReadPlatformService, loanReadPlatformService, fromApiJsonHelper,
@@ -704,7 +706,7 @@ public class LoanAccountConfiguration {
                 loanScheduleService, loanChargeValidator, reprocessLoanTransactionsService, journalEntryPoster, loanBalanceService,
                 loanOriginatorLinkingService, loanChargeService, loanDownPaymentFeeEventNotifier, loanAccountService,
                 loanWriteServiceHelper, loanCounterService, loanDeferredChargeWritePlatformService, standingInstructionRepository,
-                loanDeferredChargeAmortizationProcessingService);
+                loanDeferredChargeAmortizationProcessingService, cutoffFirstRepaymentDateResolver);
     }
 
     @Bean

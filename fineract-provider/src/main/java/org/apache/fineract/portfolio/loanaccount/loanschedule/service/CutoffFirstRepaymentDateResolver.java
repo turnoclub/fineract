@@ -21,6 +21,7 @@ package org.apache.fineract.portfolio.loanaccount.loanschedule.service;
 import java.time.LocalDate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -66,6 +67,38 @@ public class CutoffFirstRepaymentDateResolver {
         final LocalDate targetMonth = anchorDate.plusMonths(monthsToAdd);
         final int dayOfMonth = Math.min(installmentDay, targetMonth.lengthOfMonth());
         return targetMonth.withDayOfMonth(dayOfMonth);
+    }
+
+    /**
+     * Re-derives the first repayment date at disbursement, anchored on the actual disbursement date, for a loan whose
+     * stored first repayment date came from the cutoff rule at creation.
+     *
+     * <p>
+     * The creation-time anchor can't be recovered (approval overwrites the expected disbursement date), so a stored date
+     * counts as rule-derived when it falls on the product's installment day. A date on any other day was supplied by
+     * the caller and is kept. A caller-supplied date that happens to fall on the installment day is re-aligned too.
+     * </p>
+     *
+     * @return the new first repayment date, or {@code null} when nothing should change (no config for the product, no
+     *         stored date, a caller-supplied date, a multi-tranche loan, an interest-start date, or the date is already
+     *         right)
+     */
+    public LocalDate resolveOnDisbursement(final Loan loan, final LocalDate actualDisbursementDate) {
+        if (loan == null || actualDisbursementDate == null || loan.isMultiDisburmentLoan() || loan.loanProduct() == null
+                || loan.getInterestChargedFromDate() != null) {
+            return null;
+        }
+        final LocalDate stored = loan.getExpectedFirstRepaymentOnDate();
+        if (stored == null) {
+            return null;
+        }
+        final Long productId = loan.loanProduct().getId();
+        final int[] config = readConfig(productId);
+        if (config == null || stored.getDayOfMonth() != Math.min(config[0], stored.lengthOfMonth())) {
+            return null;
+        }
+        final LocalDate recalculated = resolve(productId, actualDisbursementDate);
+        return recalculated == null || recalculated.equals(stored) ? null : recalculated;
     }
 
     /** @return [installmentDay, cutoffDay] or null if no usable config row exists for the product. */

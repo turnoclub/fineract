@@ -28,6 +28,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.LocalDate;
+import org.apache.fineract.portfolio.loanaccount.domain.Loan;
+import org.apache.fineract.portfolio.loanproduct.domain.LoanProduct;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -95,5 +97,67 @@ public class CutoffFirstRepaymentDateResolverTest {
         assertNull(resolver.resolve(null, LocalDate.of(2026, 1, 15)));
         assertNull(resolver.resolve(7L, null));
         verifyNoInteractions(jdbcTemplate);
+    }
+
+    private Loan loanWith(final LocalDate stored, final LocalDate expectedDisbursement, final LocalDate interestChargedFrom) {
+        final Loan loan = mock(Loan.class);
+        final LoanProduct product = mock(LoanProduct.class);
+        when(product.getId()).thenReturn(7L);
+        when(loan.loanProduct()).thenReturn(product);
+        when(loan.getExpectedFirstRepaymentOnDate()).thenReturn(stored);
+        when(loan.getExpectedDisbursedOnLocalDate()).thenReturn(expectedDisbursement);
+        when(loan.getInterestChargedFromDate()).thenReturn(interestChargedFrom);
+        return loan;
+    }
+
+    // Created with expected disbursement 7 Dec (-> 5 Jan), actually disbursed 21 Dec (-> 5 Feb).
+    @Test
+    public void disbursementAfterCutoffMovesDerivedFirstRepaymentDate() {
+        givenConfig(5, 20);
+        final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
+        assertEquals(LocalDate.of(2027, 2, 5), resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+    }
+
+    // Approval overwrites the expected disbursement date with the new one, so it can't be used to detect a derived date.
+    @Test
+    public void worksWhenApprovalAlreadyMovedExpectedDisbursementDate() {
+        givenConfig(5, 20);
+        final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 21), null);
+        assertEquals(LocalDate.of(2027, 2, 5), resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+    }
+
+    @Test
+    public void disbursementWithinSameCutoffWindowChangesNothing() {
+        givenConfig(5, 20);
+        final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 15)));
+    }
+
+    @Test
+    public void callerSuppliedFirstRepaymentDateIsKept() {
+        givenConfig(5, 20);
+        final Loan loan = loanWith(LocalDate.of(2027, 3, 12), LocalDate.of(2026, 12, 7), null);
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+    }
+
+    @Test
+    public void interestChargedFromDateStaysTheAnchorOnDisbursement() {
+        givenConfig(5, 20);
+        final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), LocalDate.of(2026, 12, 10));
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+    }
+
+    @Test
+    public void multiTrancheLoanIsNotRecalculated() {
+        final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
+        when(loan.isMultiDisburmentLoan()).thenReturn(true);
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+        verifyNoInteractions(jdbcTemplate);
+    }
+
+    @Test
+    public void productWithoutConfigIsNotRecalculated() {
+        final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
     }
 }

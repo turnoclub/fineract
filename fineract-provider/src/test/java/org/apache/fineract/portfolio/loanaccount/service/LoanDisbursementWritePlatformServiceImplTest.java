@@ -95,6 +95,7 @@ import org.apache.fineract.portfolio.loanaccount.domain.LoanSummary;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransaction;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionRepository;
 import org.apache.fineract.portfolio.loanaccount.domain.LoanTransactionType;
+import org.apache.fineract.portfolio.loanaccount.loanschedule.service.CutoffFirstRepaymentDateResolver;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanChargeValidator;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanDownPaymentTransactionValidator;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanTransactionValidator;
@@ -209,6 +210,9 @@ public class LoanDisbursementWritePlatformServiceImplTest {
 
     @Mock
     private LoanDeferredChargeAmortizationProcessingService loanDeferredChargeAmortizationProcessingService;
+
+    @Mock
+    private CutoffFirstRepaymentDateResolver cutoffFirstRepaymentDateResolver;
 
     @InjectMocks
     private LoanDisbursementWritePlatformServiceImpl loanDisbursementWritePlatformService;
