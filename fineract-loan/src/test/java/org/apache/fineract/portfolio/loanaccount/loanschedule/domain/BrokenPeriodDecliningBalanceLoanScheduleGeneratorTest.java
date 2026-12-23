@@ -170,6 +170,68 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGeneratorTest {
         assertEquals(new BigDecimal("6195.42"), result.principal().getAmount());
     }
 
+    // --- DMI: DAYS_360_SYMMETRIC ---
+
+    @Test
+    public void days360SymmetricCountsFebruaryAsThirtyDays() {
+        // DMI loan 44823: 328500 @22%/36m, interest start 26-Feb-2025, first due 05-Apr-2025.
+        // 30/360 gives 39 days (ADJUSTED_DAYS_SYMMETRIC gives 40); DMI interest 7829.23, principal 6523.07.
+        final BigDecimal principal = BigDecimal.valueOf(328500);
+        givenLoan(principal, BigDecimal.valueOf(22), 36, LocalDate.of(2025, 2, 26), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
+        final PrincipalInterest result = generate(principal, LocalDate.of(2025, 3, 5), LocalDate.of(2025, 4, 5), 1);
+        // 328500 * 22 / 36000 * 39 = 7829.25 (DMI shows 7829.23, a 2 paise rounding difference on their side)
+        assertEquals(new BigDecimal("7829.25"), result.interest().getAmount());
+        assertEquals(new BigDecimal("6523.06"), result.principal().getAmount());
+    }
+
+    @Test
+    public void days360SymmetricStartOnThe31stCountsFromTheFirst() {
+        // 340000 @24%/36m, interest start 31-Mar-2025, first due 05-May-2025: 34 days as on DMI's schedule.
+        final BigDecimal principal = BigDecimal.valueOf(340000);
+        givenLoan(principal, BigDecimal.valueOf(24), 36, LocalDate.of(2025, 3, 31), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
+        final PrincipalInterest result = generate(principal, LocalDate.of(2025, 4, 5), LocalDate.of(2025, 5, 5), 1);
+        // 340000 * 24 / 36000 * 34 = 7706.67 (DMI 7706.66)
+        assertEquals(new BigDecimal("7706.67"), result.interest().getAmount());
+    }
+
+    @Test
+    public void days360SymmetricShortPeriodShrinksFirstInstallment() {
+        // Same golden as ADJUSTED_DAYS_SYMMETRIC: 14-Jul-2025 to 05-Aug-2025 is 21 days on 30/360 too.
+        final BigDecimal principal = BigDecimal.valueOf(320000);
+        givenLoan(principal, BigDecimal.valueOf(23), 36, LocalDate.of(2025, 7, 14), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
+        final PrincipalInterest result = generate(principal, LocalDate.of(2025, 7, 5), LocalDate.of(2025, 8, 5), 1);
+        assertEquals(new BigDecimal("4293.33"), result.interest().getAmount());
+        assertEquals(new BigDecimal("6253.78"), result.principal().getAmount());
+    }
+
+    @Test
+    public void days360SymmetricThirtyDaysReturnsStock() {
+        final BigDecimal principal = BigDecimal.valueOf(300000);
+        givenLoan(principal, BigDecimal.valueOf(22), 36, LocalDate.of(2026, 12, 5), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
+        final PrincipalInterest result = generate(principal, LocalDate.of(2026, 12, 5), LocalDate.of(2027, 1, 5), 1);
+        assertEquals(new BigDecimal("5500.00"), result.interest().getAmount());
+    }
+
+    @Test
+    public void days360SymmetricLeavesLaterPeriodsToStock() {
+        final BigDecimal principal = BigDecimal.valueOf(312000);
+        givenLoan(principal, BigDecimal.valueOf(22), 36, LocalDate.of(2026, 4, 21), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
+        final PrincipalInterest result = generate(principal, LocalDate.of(2026, 6, 5), LocalDate.of(2026, 7, 5), 2);
+        assertEquals(new BigDecimal("5720.00"), result.interest().getAmount());
+    }
+
+    @Test
+    public void brokenPeriodDays360() {
+        assertEquals(39, BrokenPeriodDecliningBalanceLoanScheduleGenerator.brokenPeriodDays360(LocalDate.of(2025, 2, 26),
+                LocalDate.of(2025, 4, 5)));
+        assertEquals(34, BrokenPeriodDecliningBalanceLoanScheduleGenerator.brokenPeriodDays360(LocalDate.of(2025, 3, 31),
+                LocalDate.of(2025, 5, 5)));
+        assertEquals(37, BrokenPeriodDecliningBalanceLoanScheduleGenerator.brokenPeriodDays360(LocalDate.of(2025, 2, 28),
+                LocalDate.of(2025, 4, 5)));
+        assertEquals(65, BrokenPeriodDecliningBalanceLoanScheduleGenerator.brokenPeriodDays360(LocalDate.of(2026, 11, 30),
+                LocalDate.of(2027, 2, 5)));
+    }
+
     // --- Legacy (null method) and Vivriti (ACTUAL_DAYS_SURCHARGE) ---
 
     @Test

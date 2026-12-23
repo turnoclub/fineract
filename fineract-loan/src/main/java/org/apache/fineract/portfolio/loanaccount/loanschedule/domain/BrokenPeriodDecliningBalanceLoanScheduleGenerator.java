@@ -57,6 +57,9 @@ import org.springframework.stereotype.Component;
  * month &rarr; &minus;1 day, February &rarr; +2). The principal always stays on a 30-day basis, so the installment
  * moves symmetrically: EMI + dailyRate&times;(adjustedDays&minus;30), smaller than the EMI for short broken
  * periods.</li>
+ * <li>{@code DAYS_360_SYMMETRIC}: as {@code ADJUSTED_DAYS_SYMMETRIC}, but the broken days are counted on 30/360 from the
+ * interest-start date to the first due date, so every month in the broken period counts as 30 days. An interest start
+ * on the 31st counts as the 1st of the next month. Fitted to DMI Finance's schedules.</li>
  * <li>{@code STANDARD}: explicit opt-out, stock Fineract first period.</li>
  * <li>{@code DAYS_360_LEVEL_EMI} (used by Northern Arc): replaces EVERY period, not just the first: EMI = annuity
  * rounded UP to the rupee; interest = round2(balance &times; round8(rate / 36000)) &times; days360(start, end);
@@ -133,7 +136,9 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
             return stock;
         }
         final boolean adjustedSymmetric = BrokenPeriodMethodResolver.ADJUSTED_DAYS_SYMMETRIC.equalsIgnoreCase(method);
-        if (method != null && !adjustedSymmetric && !BrokenPeriodMethodResolver.ACTUAL_DAYS_SURCHARGE.equalsIgnoreCase(method)) {
+        final boolean days360Symmetric = BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC.equalsIgnoreCase(method);
+        if (method != null && !adjustedSymmetric && !days360Symmetric
+                && !BrokenPeriodMethodResolver.ACTUAL_DAYS_SURCHARGE.equalsIgnoreCase(method)) {
             throw new GeneralPlatformDomainRuleException("error.msg.loan.product.broken.period.method.unknown",
                     "Unknown broken_period_method '" + method + "' configured for loan product " + loanApplicationTerms.getLoanProductId()
                             + " in loan_product_first_emi_config",
@@ -148,9 +153,16 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
                 : loanApplicationTerms.getExpectedDisbursementDate();
         final int actualBrokenDays = DateUtils.getExactDifferenceInDays(interestStartDate, periodEndDate);
 
-        // DMI-style day count normalizes the interest-start month to 30 days (31-day month -1, February +2).
-        final int brokenDays = adjustedSymmetric ? actualBrokenDays - (interestStartDate.lengthOfMonth() - DAYS_IN_MONTH)
-                : actualBrokenDays;
+        // ADJUSTED_DAYS_SYMMETRIC normalizes only the interest-start month to 30 days (31-day month -1, February +2);
+        // DAYS_360_SYMMETRIC counts every month of the broken period as 30 days.
+        final int brokenDays;
+        if (days360Symmetric) {
+            brokenDays = brokenPeriodDays360(interestStartDate, periodEndDate);
+        } else if (adjustedSymmetric) {
+            brokenDays = actualBrokenDays - (interestStartDate.lengthOfMonth() - DAYS_IN_MONTH);
+        } else {
+            brokenDays = actualBrokenDays;
+        }
         if (brokenDays == DAYS_IN_MONTH) {
             return stock; // a full 30-day-equivalent month: stock already matches
         }
@@ -165,7 +177,7 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
 
         final Money emi = stock.principal().plus(stock.interest()); // plain-annuity installment (whole rupee)
         final Money newPrincipal;
-        if (adjustedSymmetric || brokenDays > DAYS_IN_MONTH) {
+        if (adjustedSymmetric || days360Symmetric || brokenDays > DAYS_IN_MONTH) {
             // Principal stays on a 30-day basis, so installment = EMI + dailyRate*(brokenDays-30). Applies to the
             // legacy/Vivriti long first period (surcharge) and to BOTH directions of the DMI symmetric method
             // (negative delta shrinks the first installment below the EMI).
@@ -325,6 +337,15 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         }
         final double emi = (principal * monthlyRate) / (1 - Math.pow(1 + monthlyRate, -n));
         return BigDecimal.valueOf(emi).setScale(0, RoundingMode.CEILING);
+    }
+
+    /**
+     * 30/360 broken-period day count for {@code DAYS_360_SYMMETRIC}: an interest start on the 31st counts as the 1st of
+     * the next month (31 Mar to 5 May is 34 days, not 35), otherwise {@link #days360}.
+     */
+    static int brokenPeriodDays360(final LocalDate start, final LocalDate end) {
+        final LocalDate effectiveStart = start.getDayOfMonth() == 31 ? start.plusDays(1) : start;
+        return days360(effectiveStart, end);
     }
 
     /**
