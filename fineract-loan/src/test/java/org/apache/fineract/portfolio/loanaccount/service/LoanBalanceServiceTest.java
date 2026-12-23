@@ -48,7 +48,7 @@ class LoanBalanceServiceTest {
     private static MockedStatic<MoneyHelper> moneyHelperMock;
 
     private final LoanBalanceService service = new LoanBalanceService(mock(CapitalizedIncomeBalanceService.class),
-            mock(FlushModeHandler.class));
+            mock(FlushModeHandler.class), mock(ForeclosureInterestResolver.class));
 
     @BeforeAll
     static void setUpStatics() {

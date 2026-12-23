@@ -20,6 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.loanschedule.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -27,12 +28,16 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.sql.SQLException;
 import java.time.LocalDate;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanproduct.domain.LoanProduct;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.ResultSetExtractor;
 
@@ -85,10 +90,11 @@ public class CutoffFirstRepaymentDateResolverTest {
         assertNull(resolver.resolve(7L, LocalDate.of(2026, 1, 15)));
     }
 
-    @Test
-    public void returnsNullWhenDatatableIsAbsent() {
+    @ParameterizedTest
+    @ValueSource(strings = { "42P01", "42703", "42S02", "42S22" })
+    public void returnsNullWhenConfigTableOrColumnIsAbsent(String state) {
         when(jdbcTemplate.query(anyString(), any(ResultSetExtractor.class), eq(7L)))
-                .thenThrow(new DataAccessResourceFailureException("table missing"));
+                .thenThrow(new BadSqlGrammarException("query", "sql", new SQLException("missing schema object", state)));
         assertNull(resolver.resolve(7L, LocalDate.of(2026, 1, 15)));
     }
 
@@ -115,7 +121,7 @@ public class CutoffFirstRepaymentDateResolverTest {
     public void disbursementAfterCutoffMovesDerivedFirstRepaymentDate() {
         givenConfig(5, 20);
         final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
-        assertEquals(LocalDate.of(2027, 2, 5), resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+        assertEquals(LocalDate.of(2027, 2, 5), resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21), null));
     }
 
     // Approval overwrites the expected disbursement date with the new one, so it can't be used to detect a derived date.
@@ -123,41 +129,66 @@ public class CutoffFirstRepaymentDateResolverTest {
     public void worksWhenApprovalAlreadyMovedExpectedDisbursementDate() {
         givenConfig(5, 20);
         final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 21), null);
-        assertEquals(LocalDate.of(2027, 2, 5), resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+        assertEquals(LocalDate.of(2027, 2, 5), resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21), null));
     }
 
     @Test
     public void disbursementWithinSameCutoffWindowChangesNothing() {
         givenConfig(5, 20);
         final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
-        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 15)));
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 15), null));
     }
 
     @Test
     public void callerSuppliedFirstRepaymentDateIsKept() {
         givenConfig(5, 20);
         final Loan loan = loanWith(LocalDate.of(2027, 3, 12), LocalDate.of(2026, 12, 7), null);
-        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21), null));
     }
 
     @Test
     public void interestChargedFromDateStaysTheAnchorOnDisbursement() {
         givenConfig(5, 20);
         final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), LocalDate.of(2026, 12, 10));
-        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21), null));
+    }
+
+    @Test
+    public void finalInterestStartMovesProvisionalFirstEmiAcrossCutoff() {
+        givenConfig(5, 20);
+        final LocalDate disbursement = LocalDate.of(2026, 4, 18);
+        final LocalDate provisionalDue = LocalDate.of(2026, 5, 5);
+        final Loan loan = loanWith(provisionalDue, disbursement, disbursement);
+        assertEquals(provisionalDue, resolver.resolve(7L, disbursement));
+        assertNull(resolver.resolveOnDisbursement(loan, disbursement, null));
+        assertEquals(LocalDate.of(2026, 6, 5), resolver.resolveOnDisbursement(loan, disbursement, LocalDate.of(2026, 4, 21)));
     }
 
     @Test
     public void multiTrancheLoanIsNotRecalculated() {
         final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
         when(loan.isMultiDisburmentLoan()).thenReturn(true);
-        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21), null));
         verifyNoInteractions(jdbcTemplate);
     }
 
     @Test
     public void productWithoutConfigIsNotRecalculated() {
         final Loan loan = loanWith(LocalDate.of(2027, 1, 5), LocalDate.of(2026, 12, 7), null);
-        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21)));
+        assertNull(resolver.resolveOnDisbursement(loan, LocalDate.of(2026, 12, 21), null));
+    }
+
+    @Test
+    public void unrelatedSqlGrammarFailurePropagates() {
+        when(jdbcTemplate.query(anyString(), any(ResultSetExtractor.class), eq(7L)))
+                .thenThrow(new BadSqlGrammarException("query", "sql", new SQLException("syntax error", "42601")));
+        assertThrows(BadSqlGrammarException.class, () -> resolver.resolve(7L, LocalDate.of(2026, 1, 15)));
+    }
+
+    @Test
+    public void unexpectedDataAccessFailurePropagatesInsteadOfFallingBack() {
+        when(jdbcTemplate.query(anyString(), any(ResultSetExtractor.class), eq(7L)))
+                .thenThrow(new DataAccessResourceFailureException("connection lost"));
+        assertThrows(DataAccessResourceFailureException.class, () -> resolver.resolve(7L, LocalDate.of(2026, 1, 15)));
     }
 }

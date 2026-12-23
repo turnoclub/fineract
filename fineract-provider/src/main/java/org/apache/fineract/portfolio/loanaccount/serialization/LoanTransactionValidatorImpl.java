@@ -186,6 +186,16 @@ public class LoanTransactionValidatorImpl implements LoanTransactionValidator {
                         "Loan: " + loan.getId() + " disbursement is not allowed on charged-off loan.");
             }
 
+            if (command.parameterExists(LoanApiConstants.interestChargedFromDateParameterName)) {
+                final LocalDate interestStart = command
+                        .localDateValueOfParameterNamed(LoanApiConstants.interestChargedFromDateParameterName);
+                baseDataValidator.reset().parameter(LoanApiConstants.interestChargedFromDateParameterName).value(interestStart).notNull();
+                if (loan.isDisbursed()) {
+                    baseDataValidator.failWithCodeAndMessage("only.on.first.disbursement",
+                            "Interest start can only be specified on the first disbursement.");
+                }
+            }
+
             boolean isSingleDisburseLoan = !loan.getLoanProduct().isMultiDisburseLoan();
             boolean isSingleDisburseNotApprovedOrDisbursedAlready = isSingleDisburseLoan && !(loan.isApproved() && loan.isNotDisbursed());
             boolean isMultiDisburseLoanAndAllTranchesDisbursed = loan.getLoanProduct().isMultiDisburseLoan()
@@ -994,6 +1004,7 @@ public class LoanTransactionValidatorImpl implements LoanTransactionValidator {
                     LoanApiConstants.ORIGINATORS_PARAM, LoanApiConstants.skipDownPaymentFeeParameterName,
                     LoanApiConstants.downPaymentFeeAmountParameterName));
         }
+        disbursementParameters.add(LoanApiConstants.interestChargedFromDateParameterName);
         return disbursementParameters;
     }
 

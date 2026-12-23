@@ -26,6 +26,7 @@ import org.apache.fineract.infrastructure.core.service.MathUtil;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
 import org.apache.fineract.portfolio.loanaccount.exception.InvalidLoanStateTransitionException;
 import org.apache.fineract.portfolio.loanaccount.exception.LoanDisbursalException;
+import org.apache.fineract.portfolio.loanaccount.exception.MinDaysBetweenDisbursalAndFirstRepaymentViolationException;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -62,6 +63,15 @@ public final class LoanDisbursementValidator {
             throw new InvalidLoanStateTransitionException("disbursal",
                     "amount.can't.be.greater.than.maximum.applied.loan.amount.calculation", errorMessage, totalDisbursed,
                     maxDisbursedAmount);
+        }
+    }
+
+    public static void validateMinimumDaysBetweenDisbursalAndFirstRepayment(final LocalDate disbursalDate,
+            final LocalDate firstRepaymentDate, final Integer minimumDaysBetweenDisbursalAndFirstRepayment) {
+        final LocalDate minimumFirstRepaymentDate = disbursalDate.plusDays(minimumDaysBetweenDisbursalAndFirstRepayment);
+        if (DateUtils.isBefore(firstRepaymentDate, minimumFirstRepaymentDate)) {
+            throw new MinDaysBetweenDisbursalAndFirstRepaymentViolationException(disbursalDate, firstRepaymentDate,
+                    minimumDaysBetweenDisbursalAndFirstRepayment);
         }
     }
 

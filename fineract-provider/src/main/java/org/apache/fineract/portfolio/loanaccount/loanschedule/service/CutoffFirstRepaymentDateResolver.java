@@ -22,7 +22,7 @@ import java.time.LocalDate;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.portfolio.loanaccount.domain.Loan;
-import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -40,8 +40,7 @@ import org.springframework.stereotype.Component;
  *
  * <p>
  * Returns {@code null} when the product has no config row (or the datatable is absent), in which case the caller keeps
- * Fineract's stock derivation. Add-only component; the only core touch-point is the single call site in
- * {@code LoanScheduleAssembler}.
+ * Fineract's stock derivation.
  * </p>
  */
 @Slf4j
@@ -61,6 +60,10 @@ public class CutoffFirstRepaymentDateResolver {
         if (config == null) {
             return null;
         }
+        return calculate(anchorDate, config);
+    }
+
+    private LocalDate calculate(final LocalDate anchorDate, final int[] config) {
         final int installmentDay = config[0];
         final int cutoffDay = config[1];
         final int monthsToAdd = anchorDate.getDayOfMonth() <= cutoffDay ? 1 : 2;
@@ -70,35 +73,28 @@ public class CutoffFirstRepaymentDateResolver {
     }
 
     /**
-     * Re-derives the first repayment date at disbursement, anchored on the actual disbursement date, for a loan whose
-     * stored first repayment date came from the cutoff rule at creation.
+     * Re-derive the first repayment from an explicit final interest start, or from actual disbursement if there is no
+     * stored interest start. Approval can overwrite the proposed disbursement date, so only the installment day can
+     * identify a rule-derived date. Preserve stored dates on other days, and leave multi-tranche terms alone.
      *
-     * <p>
-     * The creation-time anchor can't be recovered (approval overwrites the expected disbursement date), so a stored date
-     * counts as rule-derived when it falls on the product's installment day. A date on any other day was supplied by
-     * the caller and is kept. A caller-supplied date that happens to fall on the installment day is re-aligned too.
-     * </p>
-     *
-     * @return the new first repayment date, or {@code null} when nothing should change (no config for the product, no
-     *         stored date, a caller-supplied date, a multi-tranche loan, an interest-start date, or the date is already
-     *         right)
+     * @return the replacement first repayment date, or {@code null} to retain the current one
      */
-    public LocalDate resolveOnDisbursement(final Loan loan, final LocalDate actualDisbursementDate) {
+    public LocalDate resolveOnDisbursement(final Loan loan, final LocalDate actualDisbursementDate, final LocalDate interestStart) {
         if (loan == null || actualDisbursementDate == null || loan.isMultiDisburmentLoan() || loan.loanProduct() == null
-                || loan.getInterestChargedFromDate() != null) {
+                || (interestStart == null && loan.getInterestChargedFromDate() != null)) {
             return null;
         }
         final LocalDate stored = loan.getExpectedFirstRepaymentOnDate();
-        if (stored == null) {
+        if (stored == null && interestStart == null) {
             return null;
         }
         final Long productId = loan.loanProduct().getId();
         final int[] config = readConfig(productId);
-        if (config == null || stored.getDayOfMonth() != Math.min(config[0], stored.lengthOfMonth())) {
+        if (config == null || (stored != null && stored.getDayOfMonth() != Math.min(config[0], stored.lengthOfMonth()))) {
             return null;
         }
-        final LocalDate recalculated = resolve(productId, actualDisbursementDate);
-        return recalculated == null || recalculated.equals(stored) ? null : recalculated;
+        final LocalDate recalculated = calculate(interestStart != null ? interestStart : actualDisbursementDate, config);
+        return recalculated.equals(stored) ? null : recalculated;
     }
 
     /** @return [installmentDay, cutoffDay] or null if no usable config row exists for the product. */
@@ -114,8 +110,10 @@ public class CutoffFirstRepaymentDateResolver {
                 }
                 return null;
             }, loanProductId);
-        } catch (final DataAccessException e) {
-            // Datatable not registered / not present for this tenant: fall back to stock derivation.
+        } catch (final BadSqlGrammarException e) {
+            if (!FirstEmiConfigSchema.isMissingTableOrColumn(e)) {
+                throw e;
+            }
             log.debug("{} not readable for product {}: {}", DATATABLE, loanProductId, e.getMessage());
             return null;
         }

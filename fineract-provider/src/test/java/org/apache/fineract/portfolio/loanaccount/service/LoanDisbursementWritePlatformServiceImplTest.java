@@ -102,12 +102,16 @@ import org.apache.fineract.portfolio.loanaccount.serialization.LoanTransactionVa
 import org.apache.fineract.portfolio.loanaccount.service.LoanDisbursementService.DownPaymentFeesPreparation;
 import org.apache.fineract.portfolio.loanorigination.exception.LoanOriginatorNotActiveException;
 import org.apache.fineract.portfolio.loanorigination.exception.LoanOriginatorNotFoundException;
+import org.apache.fineract.portfolio.loanaccount.exception.MinDaysBetweenDisbursalAndFirstRepaymentViolationException;
 import org.apache.fineract.portfolio.loanproduct.domain.LoanProduct;
+import org.apache.fineract.portfolio.loanproduct.domain.RepaymentStartDateType;
 import org.apache.fineract.portfolio.loanproduct.domain.LoanProductRelatedDetail;
 import org.apache.fineract.portfolio.loanproduct.exception.LinkedAccountRequiredException;
 import org.apache.fineract.portfolio.paymentdetail.service.PaymentDetailWritePlatformService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
@@ -294,6 +298,75 @@ public class LoanDisbursementWritePlatformServiceImplTest {
         // ASSERT: The private disburseLoan() calls updateLoanSummaryDerivedFields once.
         // Our fix adds a second call after the account-transfer charge loop.
         verify(loanBalanceService, times(2)).updateLoanSummaryDerivedFields(loan);
+        verify(loan, never()).setInterestChargedFromDate(any());
+    }
+
+    @Test
+    @MockitoSettings(strictness = Strictness.LENIENT)
+    public void disburseOnExpectedDateBuildsActualScheduleWithFinalInterestStart() {
+        setupMoneyHelper();
+        final LocalDate expected = LocalDate.of(2025, 4, 18);
+        final LocalDate interestStart = LocalDate.of(2025, 4, 21);
+        final LocalDate firstEmi = LocalDate.of(2025, 6, 5);
+        givenLoanReadyForDisbursement(expected, Set.of());
+        when(loan.getExpectedDisbursedOnLocalDate()).thenReturn(expected);
+        when(command.localDateValueOfParameterNamed(LoanApiConstants.interestChargedFromDateParameterName)).thenReturn(interestStart);
+        when(cutoffFirstRepaymentDateResolver.resolveOnDisbursement(loan, expected, interestStart)).thenReturn(firstEmi);
+        final ScheduleGeneratorDTO schedule = mock(ScheduleGeneratorDTO.class);
+        when(loanUtilService.buildScheduleGeneratorDTO(loan, null)).thenReturn(schedule);
+        when(schedule.getCalculatedRepaymentsStartingFromDate()).thenReturn(firstEmi);
+        when(loan.getRepaymentStartDateType()).thenReturn(RepaymentStartDateType.DISBURSEMENT_DATE);
+        when(loan.loanProduct().getMinimumDaysBetweenDisbursalAndFirstRepayment()).thenReturn(30);
+        when(loan.fetchRepaymentScheduleInstallment(1).getDueDate()).thenReturn(LocalDate.of(2025, 5, 5));
+
+        loanDisbursementWritePlatformService.disburseLoan(LOAN_ID, command, true);
+
+        final InOrder order = inOrder(loan, loanUtilService, loanScheduleService, loanAccountService);
+        order.verify(loan).setInterestChargedFromDate(interestStart);
+        order.verify(loan).setExpectedFirstRepaymentOnDate(firstEmi);
+        order.verify(loanUtilService).buildScheduleGeneratorDTO(loan, null);
+        order.verify(loanScheduleService).regenerateRepaymentSchedule(loan, schedule);
+        order.verify(loanAccountService).saveAndFlushLoanAndInstallmentsWithDataIntegrityViolationChecks(loan);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true, 0", "true, 1", "false, 0", "false, 1" })
+    @MockitoSettings(strictness = Strictness.LENIENT)
+    public void finalInterestStartMustPrecedeFirstDueBeforePosting(boolean calculated, int daysAfterDue) {
+        setupMoneyHelper();
+        final LocalDate actual = LocalDate.of(2025, 4, 18);
+        givenLoanReadyForDisbursement(actual, Set.of());
+        final LocalDate firstDue = actual.plusMonths(1);
+        when(command.localDateValueOfParameterNamed(LoanApiConstants.interestChargedFromDateParameterName))
+                .thenReturn(firstDue.plusDays(daysAfterDue));
+        final ScheduleGeneratorDTO schedule = mock(ScheduleGeneratorDTO.class);
+        when(loanUtilService.buildScheduleGeneratorDTO(loan, null)).thenReturn(schedule);
+        when(schedule.getCalculatedRepaymentsStartingFromDate()).thenReturn(calculated ? firstDue : null);
+        when(loan.fetchRepaymentScheduleInstallment(1).getDueDate()).thenReturn(calculated ? firstDue.plusMonths(1) : firstDue);
+
+        final GeneralPlatformDomainRuleException failure = assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> loanDisbursementWritePlatformService.disburseLoan(LOAN_ID, command, true));
+        assertEquals("error.msg.loan.disbursal.interest.start.must.precede.first.repayment", failure.getGlobalisationMessageCode());
+        verifyNoInteractions(businessEventNotifierService, paymentDetailWritePlatformService, loanTransactionRepository,
+                accountTransfersWritePlatformService, loanScheduleService, loanAccountService);
+    }
+
+    @Test
+    @MockitoSettings(strictness = Strictness.LENIENT)
+    public void finalDueDateCannotViolateProductMinimum() {
+        setupMoneyHelper();
+        final LocalDate actual = LocalDate.of(2025, 4, 18);
+        givenLoanReadyForDisbursement(actual, Set.of());
+        when(command.localDateValueOfParameterNamed(LoanApiConstants.interestChargedFromDateParameterName)).thenReturn(actual);
+        final ScheduleGeneratorDTO schedule = mock(ScheduleGeneratorDTO.class);
+        when(loanUtilService.buildScheduleGeneratorDTO(loan, null)).thenReturn(schedule);
+        when(schedule.getCalculatedRepaymentsStartingFromDate()).thenReturn(LocalDate.of(2025, 5, 5));
+        when(loan.getRepaymentStartDateType()).thenReturn(RepaymentStartDateType.DISBURSEMENT_DATE);
+        when(loan.loanProduct().getMinimumDaysBetweenDisbursalAndFirstRepayment()).thenReturn(30);
+
+        assertThrows(MinDaysBetweenDisbursalAndFirstRepaymentViolationException.class,
+                () -> loanDisbursementWritePlatformService.disburseLoan(LOAN_ID, command, true));
+        verifyNoInteractions(loanScheduleService, loanAccountService);
     }
 
     @Test

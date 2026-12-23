@@ -116,11 +116,13 @@ import org.apache.fineract.portfolio.loanaccount.exception.MultiDisbursementData
 import org.apache.fineract.portfolio.loanaccount.loanschedule.service.CutoffFirstRepaymentDateResolver;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanApplicationValidator;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanChargeValidator;
+import org.apache.fineract.portfolio.loanaccount.serialization.LoanDisbursementValidator;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanDownPaymentTransactionValidator;
 import org.apache.fineract.portfolio.loanaccount.serialization.LoanTransactionValidator;
 import org.apache.fineract.portfolio.loanaccount.service.LoanDisbursementService.DownPaymentFeesPreparation;
 import org.apache.fineract.portfolio.loanaccount.service.LoanDownPaymentFeeEventNotifier.FeeState;
 import org.apache.fineract.portfolio.loanproduct.domain.LoanProduct;
+import org.apache.fineract.portfolio.loanproduct.domain.RepaymentStartDateType;
 import org.apache.fineract.portfolio.loanproduct.exception.LinkedAccountRequiredException;
 import org.apache.fineract.portfolio.loanproduct.service.LoanEnumerations;
 import org.apache.fineract.portfolio.paymentdetail.domain.PaymentDetail;
@@ -202,6 +204,7 @@ public class LoanDisbursementWritePlatformServiceImpl implements LoanDisbursemen
         return result;
     }
 
+    @Transactional
     @Override
     public CommandProcessingResult disburseLoan(Long loanId, JsonCommand command, Boolean isAccountTransfer) {
         return disburseLoan(loanId, command, isAccountTransfer, false);
@@ -238,15 +241,33 @@ public class LoanDisbursementWritePlatformServiceImpl implements LoanDisbursemen
             loan.setActualDisbursementDate(actualDisbursementDate);
         }
 
-        // The cutoff rule runs at loan creation using the expected disbursement date. Re-run it with the actual
-        // disbursement date so the first repayment date follows the date the money really went out.
-        final LocalDate cutoffFirstRepaymentDate = cutoffFirstRepaymentDateResolver.resolveOnDisbursement(loan, actualDisbursementDate);
+        final LocalDate interestStart = command.localDateValueOfParameterNamed(LoanApiConstants.interestChargedFromDateParameterName);
+        if (interestStart != null) {
+            loan.setInterestChargedFromDate(interestStart);
+        }
+        final LocalDate cutoffFirstRepaymentDate = cutoffFirstRepaymentDateResolver.resolveOnDisbursement(loan, actualDisbursementDate,
+                interestStart);
         if (cutoffFirstRepaymentDate != null) {
             loan.setExpectedFirstRepaymentOnDate(cutoffFirstRepaymentDate);
         }
 
         // validate actual disbursement date against meeting date
         ScheduleGeneratorDTO scheduleGeneratorDTO = this.loanUtilService.buildScheduleGeneratorDTO(loan, null);
+        if (interestStart != null) {
+            final LocalDate calculatedDue = scheduleGeneratorDTO.getCalculatedRepaymentsStartingFromDate();
+            // With no explicit or calendar-derived date, use the first regular installment on the approved schedule.
+            final LocalDate firstDue = calculatedDue != null ? calculatedDue
+                    : loan.getRepaymentScheduleInstallments().stream().filter(i -> !i.isDownPayment() && !i.isAdditional())
+                            .map(LoanRepaymentScheduleInstallment::getDueDate).findFirst().orElse(null);
+            if (firstDue == null || !interestStart.isBefore(firstDue)) {
+                throw new GeneralPlatformDomainRuleException("error.msg.loan.disbursal.interest.start.must.precede.first.repayment",
+                        "Interest start must precede the first repayment date.", interestStart, firstDue);
+            }
+            if (calculatedDue != null && RepaymentStartDateType.DISBURSEMENT_DATE.equals(loan.getRepaymentStartDateType())) {
+                LoanDisbursementValidator.validateMinimumDaysBetweenDisbursalAndFirstRepayment(actualDisbursementDate, calculatedDue,
+                        loan.loanProduct().getMinimumDaysBetweenDisbursalAndFirstRepayment());
+            }
+        }
 
         businessEventNotifierService.notifyPreBusinessEvent(new LoanDisbursalBusinessEvent(loan));
 

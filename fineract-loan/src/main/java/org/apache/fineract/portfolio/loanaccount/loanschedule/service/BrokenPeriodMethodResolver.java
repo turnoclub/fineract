@@ -20,7 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.loanschedule.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -74,8 +74,10 @@ public class BrokenPeriodMethodResolver {
         try {
             return jdbcTemplate.query("SELECT broken_period_method FROM " + DATATABLE + " WHERE product_loan_id = ?",
                     rs -> rs.next() ? rs.getString("broken_period_method") : null, loanProductId);
-        } catch (final DataAccessException e) {
-            // Datatable/column not present for this tenant: fall back to legacy behaviour.
+        } catch (final BadSqlGrammarException e) {
+            if (!FirstEmiConfigSchema.isMissingTableOrColumn(e)) {
+                throw e;
+            }
             log.debug("{} not readable for product {}: {}", DATATABLE, loanProductId, e.getMessage());
             return null;
         }

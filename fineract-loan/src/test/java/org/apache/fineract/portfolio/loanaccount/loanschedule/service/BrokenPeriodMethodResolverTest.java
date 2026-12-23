@@ -20,6 +20,7 @@ package org.apache.fineract.portfolio.loanaccount.loanschedule.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -27,9 +28,13 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.sql.SQLException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.ResultSetExtractor;
 
@@ -63,10 +68,25 @@ public class BrokenPeriodMethodResolverTest {
         verifyNoInteractions(jdbcTemplate);
     }
 
-    @Test
-    public void returnsNullWhenDatatableIsAbsent() {
+    @ParameterizedTest
+    @ValueSource(strings = { "42P01", "42703", "42S02", "42S22" })
+    public void returnsNullWhenConfigTableOrColumnIsAbsent(String state) {
         when(jdbcTemplate.query(anyString(), any(ResultSetExtractor.class), eq(7L)))
-                .thenThrow(new DataAccessResourceFailureException("table missing"));
+                .thenThrow(new BadSqlGrammarException("query", "sql", new SQLException("missing schema object", state)));
         assertNull(resolver.resolve(7L));
+    }
+
+    @Test
+    public void unrelatedSqlGrammarFailurePropagates() {
+        when(jdbcTemplate.query(anyString(), any(ResultSetExtractor.class), eq(7L)))
+                .thenThrow(new BadSqlGrammarException("query", "sql", new SQLException("syntax error", "42601")));
+        assertThrows(BadSqlGrammarException.class, () -> resolver.resolve(7L));
+    }
+
+    @Test
+    public void unexpectedDataAccessFailurePropagatesInsteadOfFallingBack() {
+        when(jdbcTemplate.query(anyString(), any(ResultSetExtractor.class), eq(7L)))
+                .thenThrow(new DataAccessResourceFailureException("connection lost"));
+        assertThrows(DataAccessResourceFailureException.class, () -> resolver.resolve(7L));
     }
 }
