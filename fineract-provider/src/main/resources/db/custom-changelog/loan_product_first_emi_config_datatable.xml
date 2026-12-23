@@ -130,6 +130,8 @@
            ADJUSTED_DAYS_SYMMETRIC - DMI: days normalized to a 30-day start month; installment = EMI +/- delta
            DAYS_360_SYMMETRIC      - DMI: symmetric broken period on 30/360 (a start on the 31st counts as the
                                      1st of next month); EMI and interest truncated to the paisa, every period
+           ACTUAL_365_LEVEL_EMI    - MAS: ceil-rupee EMI, interest on actual days / 365 rounded to the rupee,
+                                     every period; installment = EMI, last clears the balance
            DAYS_360_LEVEL_EMI      - level EMI on 30/360, every period (used by Northern Arc): ceil-rupee EMI,
                                      paise-rounded daily interest, installment = EMI, last clears the balance
          VARCHAR(50) holds any of these, so adding a method needs no schema change. -->

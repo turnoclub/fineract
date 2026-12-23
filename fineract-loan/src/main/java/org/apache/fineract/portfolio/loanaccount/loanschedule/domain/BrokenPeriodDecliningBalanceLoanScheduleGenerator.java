@@ -63,6 +63,10 @@ import org.springframework.stereotype.Component;
  * &minus; trunc(OB &times; rate/1200); later installments interest = trunc(balance &times; rate/1200), principal = EMI
  * &minus; interest; the last installment clears the balance. Applies to every period.</li>
  * <li>{@code STANDARD}: explicit opt-out, stock Fineract first period.</li>
+ * <li>{@code ACTUAL_365_LEVEL_EMI} (MAS Financial): replaces EVERY period: EMI = annuity rounded UP to the rupee;
+ * interest = round(balance &times; rate/100 &times; actualDays / 365) to the rupee, HALF_UP, with actual days from the
+ * interest-start date (period 1) or the previous due date; principal = EMI &minus; interest; the last installment
+ * clears the balance. See {@link #calculateActual365LevelEmiPeriod}.</li>
  * <li>{@code DAYS_360_LEVEL_EMI} (used by Northern Arc): replaces EVERY period, not just the first: EMI = annuity
  * rounded UP to the rupee; interest = round2(balance &times; round8(rate / 36000)) &times; days360(start, end);
  * principal = EMI &minus; interest; the last installment clears the balance. See
@@ -95,6 +99,8 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
     private static final BigDecimal MONTHLY_RATE_DIVISOR = BigDecimal.valueOf(1200);
     // DAYS_360_LEVEL_EMI daily rate scale: 23% -> 0.00063889, as on Northern Arc's demand schedules.
     private static final int DAYS_360_DAILY_RATE_SCALE = 8;
+    // ACTUAL_365_LEVEL_EMI: interest = balance * annualRate% * days / (100 * 365).
+    private static final BigDecimal ACTUAL_365_DIVISOR = BigDecimal.valueOf(36500);
 
     private final BrokenPeriodMethodResolver brokenPeriodMethodResolver;
 
@@ -118,6 +124,10 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         final String method = resolveBrokenPeriodMethod(loanApplicationTerms);
         if (BrokenPeriodMethodResolver.DAYS_360_LEVEL_EMI.equalsIgnoreCase(method)) {
             return calculateDays360LevelEmiPeriod(outstandingBalance, cumulatingInterestPaymentDueToGrace, loanApplicationTerms,
+                    periodNumber, periodStartDate, periodEndDate, principalVariation, termVariations);
+        }
+        if (BrokenPeriodMethodResolver.ACTUAL_365_LEVEL_EMI.equalsIgnoreCase(method)) {
+            return calculateActual365LevelEmiPeriod(outstandingBalance, cumulatingInterestPaymentDueToGrace, loanApplicationTerms,
                     periodNumber, periodStartDate, periodEndDate, principalVariation, termVariations);
         }
         // DAYS_360_SYMMETRIC prices every installment after a broken first period (and a first period of exactly 30
@@ -313,6 +323,57 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         loanApplicationTerms.setBrokenPeriodMethod(method);
         loanApplicationTerms.setBrokenPeriodMethodResolved(true);
         return method;
+    }
+
+    /**
+     * ACTUAL_365_LEVEL_EMI period: level-EMI schedule with interest on actual days over a fixed 365-day year, in whole
+     * rupees, as on MAS Financial's repayment schedules.
+     * <ul>
+     * <li>EMI = plain annuity at annualRate/12, rounded UP to the whole rupee (or the fixedEmiAmount given on the
+     * loan).</li>
+     * <li>interest = balance &times; annualRate / 100 &times; actualDays / 365, rounded HALF_UP to the whole rupee. A
+     * leap year still divides by 365. Period 1 runs from the interest-start date (interestChargedFromDate, else
+     * disbursement); later periods from the previous due date.</li>
+     * <li>principal = EMI &minus; interest, so the first installment equals the EMI whatever the broken period; the
+     * last installment's principal is the remaining balance.</li>
+     * </ul>
+     * Same supported terms as DAYS_360_LEVEL_EMI; anything else is rejected rather than priced wrongly.
+     */
+    private PrincipalInterest calculateActual365LevelEmiPeriod(final Money outstandingBalance,
+            final Money cumulatingInterestPaymentDueToGrace, final LoanApplicationTerms loanApplicationTerms, final int periodNumber,
+            final LocalDate periodStartDate, final LocalDate periodEndDate, final SortedMap<LocalDate, Money> principalVariation,
+            final Collection<LoanTermVariationsData> termVariations) {
+        final String method = BrokenPeriodMethodResolver.ACTUAL_365_LEVEL_EMI;
+        validateLevelEmiTerms(method, loanApplicationTerms, principalVariation, termVariations);
+
+        final LocalDate start = periodNumber == 1 ? interestStartDate(loanApplicationTerms) : periodStartDate;
+        final int days = DateUtils.getExactDifferenceInDays(start, periodEndDate);
+        if (days < 0) {
+            throw new GeneralPlatformDomainRuleException("error.msg.loan.product.broken.period.method.invalid.dates",
+                    method + " interest start " + start + " is after installment due date " + periodEndDate + " (loan product "
+                            + loanApplicationTerms.getLoanProductId() + ")",
+                    loanApplicationTerms.getLoanProductId());
+        }
+        final BigDecimal interestAmount = outstandingBalance.getAmount().multiply(loanApplicationTerms.getAnnualNominalInterestRate())
+                .multiply(BigDecimal.valueOf(days)).divide(ACTUAL_365_DIVISOR, 0, RoundingMode.HALF_UP);
+        final Money interest = Money.of(outstandingBalance.getCurrency(), interestAmount);
+
+        Money principal;
+        if (loanApplicationTerms.isLastRepaymentPeriod(periodNumber)) {
+            principal = outstandingBalance;
+        } else {
+            principal = Money.of(outstandingBalance.getCurrency(), ceiledAnnuityEmi(loanApplicationTerms)).minus(interest);
+            if (principal.isLessThanZero()) {
+                throw new GeneralPlatformDomainRuleException("error.msg.loan.product.broken.period.method.interest.exceeds.emi",
+                        method + " installment " + periodNumber + " interest " + interest.getAmount() + " exceeds the EMI (loan product "
+                                + loanApplicationTerms.getLoanProductId() + ")",
+                        loanApplicationTerms.getLoanProductId());
+            }
+            if (principal.isGreaterThan(outstandingBalance)) {
+                principal = outstandingBalance;
+            }
+        }
+        return new PrincipalInterest(principal, interest, cumulatingInterestPaymentDueToGrace);
     }
 
     /**

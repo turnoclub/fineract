@@ -427,6 +427,73 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGeneratorTest {
         assertNacSchedule(BigDecimal.valueOf(337900), LocalDate.of(2026, 12, 5), NAC_363491_PRINCIPAL, NAC_363491_INTEREST);
     }
 
+    // --- MAS Financial: ACTUAL_365_LEVEL_EMI ---
+
+    private void givenMasLoan(final BigDecimal principal, final BigDecimal annualRate, final int tenure, final LocalDate disbursement) {
+        givenNacLoan(principal, annualRate, tenure, disbursement);
+        when(resolver.resolve(PRODUCT_ID)).thenReturn(BrokenPeriodMethodResolver.ACTUAL_365_LEVEL_EMI);
+    }
+
+    // MAS RPS loan 8654925: 321000 @23%/36m, disbursed 29-Apr-2026 (after the cutoff), first EMI 05-Jun-2026, EMI 12426.
+    private static final double[] MAS_8654925_PRINCIPAL = { 4942, 6451, 6378, 6503, 6817, 6763, 7073, 7033, 7171, 7806, 7463, 7764,
+            7761, 8058, 8070, 8227, 8518, 8554, 8841, 8894, 9068, 9450, 9430, 9704, 9803, 10073, 10192, 10391, 10653, 10802, 11058,
+            11229, 11448, 11745, 11901, 14966 };
+    private static final double[] MAS_8654925_INTEREST = { 7484, 5975, 6048, 5923, 5609, 5663, 5353, 5393, 5255, 4620, 4963, 4662, 4665,
+            4368, 4356, 4199, 3908, 3872, 3585, 3532, 3358, 2976, 2996, 2722, 2623, 2353, 2234, 2035, 1773, 1624, 1368, 1197, 978, 681,
+            525, 283 };
+
+    // MAS RPS loan 8655255: 375000 @24%/48m, disbursed 06-May-2026, first EMI 05-Jun-2026; runs through Feb 2028 (leap).
+    private static final double[] MAS_8655255_PRINCIPAL = { 4829, 4924, 4781, 4878, 5212, 5084, 5415, 5298, 5406, 6166, 5642, 5966,
+            5879, 6199, 6125, 6250, 6566, 6511, 6824, 6783, 6921, 7395, 7213, 7517, 7513, 7813, 7825, 7985, 8279, 8316, 8607, 8661,
+            8838, 9329, 9208, 9487, 9589, 9863, 9986, 10189, 10456, 10610, 10872, 11048, 11273, 11573, 11739, 12157 };
+    private static final double[] MAS_8655255_INTEREST = { 7397, 7302, 7445, 7348, 7014, 7142, 6811, 6928, 6820, 6060, 6584, 6260, 6347,
+            6027, 6101, 5976, 5660, 5715, 5402, 5443, 5305, 4831, 5013, 4709, 4713, 4413, 4401, 4241, 3947, 3910, 3619, 3565, 3388,
+            2897, 3018, 2739, 2637, 2363, 2240, 2037, 1770, 1616, 1354, 1178, 953, 653, 487, 240 };
+
+    // MAS RPS loan 8795209: 320000 @24%/36m, disbursed 21-Apr-2026, first EMI 05-May-2026 (14-day first period).
+    private static final double[] MAS_8795209_PRINCIPAL = { 9609, 6228, 6555, 6489, 6621, 6943, 6897, 7216, 7185, 7332, 7972, 7644,
+            7953, 7961, 8267, 8292, 8461, 8760, 8812, 9107, 9178, 9365, 9749, 9754, 10037, 10158, 10435, 10577, 10793, 11063, 11238,
+            11503, 11702, 11941, 12220, 5983 };
+    private static final double[] MAS_8795209_INTEREST = { 2946, 6327, 6000, 6066, 5934, 5612, 5658, 5339, 5370, 5223, 4583, 4911, 4602,
+            4594, 4288, 4263, 4094, 3795, 3743, 3448, 3377, 3190, 2806, 2801, 2518, 2397, 2120, 1978, 1762, 1492, 1317, 1052, 853, 614,
+            335, 122 };
+
+    @Test
+    public void actual365MatchesMasScheduleWithLongFirstPeriod() {
+        givenMasLoan(BigDecimal.valueOf(321000), BigDecimal.valueOf(23), 36, LocalDate.of(2026, 4, 29));
+        assertNacSchedule(BigDecimal.valueOf(321000), LocalDate.of(2026, 6, 5), MAS_8654925_PRINCIPAL, MAS_8654925_INTEREST);
+    }
+
+    @Test
+    public void actual365MatchesMasScheduleThroughLeapYear() {
+        givenMasLoan(BigDecimal.valueOf(375000), BigDecimal.valueOf(24), 48, LocalDate.of(2026, 5, 6));
+        assertNacSchedule(BigDecimal.valueOf(375000), LocalDate.of(2026, 6, 5), MAS_8655255_PRINCIPAL, MAS_8655255_INTEREST);
+    }
+
+    @Test
+    public void actual365MatchesMasScheduleWithShortFirstPeriod() {
+        givenMasLoan(BigDecimal.valueOf(320000), BigDecimal.valueOf(24), 36, LocalDate.of(2026, 4, 21));
+        assertNacSchedule(BigDecimal.valueOf(320000), LocalDate.of(2026, 5, 5), MAS_8795209_PRINCIPAL, MAS_8795209_INTEREST);
+    }
+
+    @Test
+    public void actual365AnchorsFirstPeriodOnInterestChargedFromDate() {
+        // Disbursed 25-Apr but interest from 29-Apr: same first installment as loan 8654925 (37 days).
+        givenMasLoan(BigDecimal.valueOf(321000), BigDecimal.valueOf(23), 36, LocalDate.of(2026, 4, 25));
+        when(terms.getInterestChargedFromLocalDate()).thenReturn(LocalDate.of(2026, 4, 29));
+        final PrincipalInterest result = generate(BigDecimal.valueOf(321000), LocalDate.of(2026, 5, 5), LocalDate.of(2026, 6, 5), 1);
+        assertEquals(0, new BigDecimal("7484").compareTo(result.interest().getAmount()));
+        assertEquals(0, new BigDecimal("4942").compareTo(result.principal().getAmount()));
+    }
+
+    @Test
+    public void actual365RejectsUnsupportedTerms() {
+        givenMasLoan(BigDecimal.valueOf(321000), BigDecimal.valueOf(23), 36, LocalDate.of(2026, 4, 29));
+        when(terms.getPrincipalGrace()).thenReturn(1);
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> generate(BigDecimal.valueOf(321000), LocalDate.of(2026, 5, 5), LocalDate.of(2026, 6, 5), 1));
+    }
+
     /**
      * NAC demand schedule fixture. The last principal is the balance carried through every installment, so any 0.30
      * rounding drift shows up there. The first due date is given explicitly (installment day 5; a disbursal after the

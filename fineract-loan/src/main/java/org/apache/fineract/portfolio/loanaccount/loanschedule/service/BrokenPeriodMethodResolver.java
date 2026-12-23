@@ -44,6 +44,8 @@ import org.springframework.stereotype.Component;
  * <li>{@link #DAYS_360_SYMMETRIC} — DMI: symmetric broken first period counted on 30/360 (a start on the 31st counts as
  * the 1st of the next month), with the EMI and every interest amount truncated to the paisa as on DMI's schedules.
  * Applies to every period, and only to products whose config row names it.</li>
+ * <li>{@link #ACTUAL_365_LEVEL_EMI} — MAS Financial: level EMI rounded up to the rupee, interest on actual days over a
+ * fixed 365-day year rounded to the rupee, every period; the first installment equals the EMI.</li>
  * <li>{@link #DAYS_360_LEVEL_EMI} — level EMI on 30/360 (used by Northern Arc): applies to EVERY period, not just the
  * first. EMI = plain annuity rounded UP to the rupee; interest =
  * round2(round2(balance&times;rate/100)/360)&times;days360(start, end); principal = EMI &minus; interest (so the first
@@ -65,6 +67,7 @@ public class BrokenPeriodMethodResolver {
     public static final String ADJUSTED_DAYS_SYMMETRIC = "ADJUSTED_DAYS_SYMMETRIC";
     public static final String DAYS_360_LEVEL_EMI = "DAYS_360_LEVEL_EMI";
     public static final String DAYS_360_SYMMETRIC = "DAYS_360_SYMMETRIC";
+    public static final String ACTUAL_365_LEVEL_EMI = "ACTUAL_365_LEVEL_EMI";
 
     private static final String DATATABLE = "loan_product_first_emi_config";
 
