@@ -57,9 +57,11 @@ import org.springframework.stereotype.Component;
  * month &rarr; &minus;1 day, February &rarr; +2). The principal always stays on a 30-day basis, so the installment
  * moves symmetrically: EMI + dailyRate&times;(adjustedDays&minus;30), smaller than the EMI for short broken
  * periods.</li>
- * <li>{@code DAYS_360_SYMMETRIC}: as {@code ADJUSTED_DAYS_SYMMETRIC}, but the broken days are counted on 30/360 from the
- * interest-start date to the first due date, so every month in the broken period counts as 30 days. An interest start
- * on the 31st counts as the 1st of the next month. Fitted to DMI Finance's schedules.</li>
+ * <li>{@code DAYS_360_SYMMETRIC} (DMI Finance): broken days counted on 30/360 from the interest-start date to the first
+ * due date (a start on the 31st counts as the 1st of the next month), and every amount truncated to the paisa: EMI =
+ * trunc(annuity); first installment interest = trunc(trunc(OB &times; rate/1200) / 30 &times; days), principal = EMI
+ * &minus; trunc(OB &times; rate/1200); later installments interest = trunc(balance &times; rate/1200), principal = EMI
+ * &minus; interest; the last installment clears the balance. Applies to every period.</li>
  * <li>{@code STANDARD}: explicit opt-out, stock Fineract first period.</li>
  * <li>{@code DAYS_360_LEVEL_EMI} (used by Northern Arc): replaces EVERY period, not just the first: EMI = annuity
  * rounded UP to the rupee; interest = round2(balance &times; round8(rate / 36000)) &times; days360(start, end);
@@ -118,6 +120,14 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
             return calculateDays360LevelEmiPeriod(outstandingBalance, cumulatingInterestPaymentDueToGrace, loanApplicationTerms,
                     periodNumber, periodStartDate, periodEndDate, principalVariation, termVariations);
         }
+        // DAYS_360_SYMMETRIC prices every installment after a broken first period (and a first period of exactly 30
+        // days) with DMI's truncated level EMI; only a broken first period goes through the symmetric math below.
+        final boolean days360SymmetricMethod = BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC.equalsIgnoreCase(method);
+        if (days360SymmetricMethod && (periodNumber > 1
+                || brokenPeriodDays360(interestStartDate(loanApplicationTerms), periodEndDate) == DAYS_IN_MONTH)) {
+            return calculateTruncatedLevelEmiPeriod(outstandingBalance, cumulatingInterestPaymentDueToGrace, loanApplicationTerms,
+                    periodNumber, principalVariation, termVariations);
+        }
 
         final PrincipalInterest stock = super.calculatePrincipalInterestComponentsForPeriod(calculator,
                 interestCalculationGraceOnRepaymentPeriodFraction, totalCumulativePrincipal, totalCumulativeInterest,
@@ -148,9 +158,7 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         // Broken period = calendar days from the INTEREST-START date (interestChargedFromDate when given, else
         // disbursement) to the first repayment date. (Under SAME_AS_REPAYMENT the period start passed in is the
         // nominal month start, not the disbursal date.)
-        final LocalDate interestStartDate = loanApplicationTerms.getInterestChargedFromLocalDate() != null
-                ? loanApplicationTerms.getInterestChargedFromLocalDate()
-                : loanApplicationTerms.getExpectedDisbursementDate();
+        final LocalDate interestStartDate = interestStartDate(loanApplicationTerms);
         final int actualBrokenDays = DateUtils.getExactDifferenceInDays(interestStartDate, periodEndDate);
 
         // ADJUSTED_DAYS_SYMMETRIC normalizes only the interest-start month to 30 days (31-day month -1, February +2);
@@ -165,6 +173,10 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         }
         if (brokenDays == DAYS_IN_MONTH) {
             return stock; // a full 30-day-equivalent month: stock already matches
+        }
+        if (days360Symmetric) {
+            validateLevelEmiTerms(BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC, loanApplicationTerms, principalVariation, termVariations);
+            return calculateTruncatedBrokenFirstPeriod(outstandingBalance, loanApplicationTerms, brokenDays, stock);
         }
 
         // Broken-period interest = round(OB * dailyRate * brokenDays), dailyRate = annualRate% / 12 / 100 / 30
@@ -212,6 +224,87 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         return result;
     }
 
+    private static LocalDate interestStartDate(final LoanApplicationTerms loanApplicationTerms) {
+        return loanApplicationTerms.getInterestChargedFromLocalDate() != null ? loanApplicationTerms.getInterestChargedFromLocalDate()
+                : loanApplicationTerms.getExpectedDisbursementDate();
+    }
+
+    /**
+     * DAYS_360_SYMMETRIC regular period, as on DMI Finance's schedules: amounts are truncated to the paisa, not rounded.
+     * <ul>
+     * <li>EMI = plain annuity at annualRate/12 on the loan principal, truncated to 2 decimals (or the fixedEmiAmount
+     * given on the loan).</li>
+     * <li>interest = balance &times; annualRate / 1200, truncated to 2 decimals.</li>
+     * <li>principal = EMI &minus; interest; the last installment's principal is the remaining balance.</li>
+     * </ul>
+     * Same supported terms as DAYS_360_LEVEL_EMI; anything else is rejected rather than priced wrongly.
+     */
+    private PrincipalInterest calculateTruncatedLevelEmiPeriod(final Money outstandingBalance,
+            final Money cumulatingInterestPaymentDueToGrace, final LoanApplicationTerms loanApplicationTerms, final int periodNumber,
+            final SortedMap<LocalDate, Money> principalVariation, final Collection<LoanTermVariationsData> termVariations) {
+        validateLevelEmiTerms(BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC, loanApplicationTerms, principalVariation, termVariations);
+
+        final BigDecimal monthlyRate = loanApplicationTerms.getAnnualNominalInterestRate().divide(MONTHLY_RATE_DIVISOR,
+                MathContext.DECIMAL128);
+        final BigDecimal interestAmount = outstandingBalance.getAmount().multiply(monthlyRate, MathContext.DECIMAL128).setScale(2,
+                RoundingMode.DOWN);
+        final Money interest = Money.of(outstandingBalance.getCurrency(), interestAmount);
+
+        Money principal;
+        if (loanApplicationTerms.isLastRepaymentPeriod(periodNumber)) {
+            principal = outstandingBalance;
+        } else {
+            principal = Money.of(outstandingBalance.getCurrency(), truncatedAnnuityEmi(loanApplicationTerms, monthlyRate)).minus(interest);
+            if (principal.isLessThanZero()) {
+                throw new GeneralPlatformDomainRuleException("error.msg.loan.product.broken.period.method.interest.exceeds.emi",
+                        BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC + " installment " + periodNumber + " interest " + interest.getAmount()
+                                + " exceeds the EMI (loan product " + loanApplicationTerms.getLoanProductId() + ")",
+                        loanApplicationTerms.getLoanProductId());
+            }
+            if (principal.isGreaterThan(outstandingBalance)) {
+                principal = outstandingBalance;
+            }
+        }
+        return new PrincipalInterest(principal, interest, cumulatingInterestPaymentDueToGrace);
+    }
+
+    /**
+     * DAYS_360_SYMMETRIC broken first period, as on DMI Finance's schedules (amounts truncated to the paisa):
+     * monthInterest = trunc(balance &times; annualRate / 1200); interest = trunc(monthInterest / 30 &times; brokenDays);
+     * principal = EMI &minus; monthInterest, so the principal stays on a 30-day basis and the installment moves by the
+     * broken-period interest in either direction.
+     */
+    private PrincipalInterest calculateTruncatedBrokenFirstPeriod(final Money outstandingBalance,
+            final LoanApplicationTerms loanApplicationTerms, final int brokenDays, final PrincipalInterest stock) {
+        final BigDecimal monthlyRate = loanApplicationTerms.getAnnualNominalInterestRate().divide(MONTHLY_RATE_DIVISOR,
+                MathContext.DECIMAL128);
+        final BigDecimal monthInterest = outstandingBalance.getAmount().multiply(monthlyRate, MathContext.DECIMAL128).setScale(2,
+                RoundingMode.DOWN);
+        final BigDecimal interestAmount = monthInterest.divide(BigDecimal.valueOf(DAYS_IN_MONTH), MathContext.DECIMAL128)
+                .multiply(BigDecimal.valueOf(brokenDays), MathContext.DECIMAL128).setScale(2, RoundingMode.DOWN);
+        final BigDecimal principalAmount = truncatedAnnuityEmi(loanApplicationTerms, monthlyRate).subtract(monthInterest);
+        final PrincipalInterest result = new PrincipalInterest(Money.of(outstandingBalance.getCurrency(), principalAmount),
+                Money.of(outstandingBalance.getCurrency(), interestAmount), stock.interestPaymentDueToGrace());
+        result.setRescheduleInterestPortion(stock.getRescheduleInterestPortion());
+        return result;
+    }
+
+    /** Annuity on the loan principal truncated to the paisa, unless the loan itself carries an EMI. */
+    private static BigDecimal truncatedAnnuityEmi(final LoanApplicationTerms loanApplicationTerms, final BigDecimal monthlyRate) {
+        if (loanApplicationTerms.getActualFixedEmiAmount() != null) {
+            return loanApplicationTerms.getActualFixedEmiAmount();
+        }
+        final BigDecimal principal = loanApplicationTerms.getPrincipal().getAmount();
+        final int n = loanApplicationTerms.getNumberOfRepayments();
+        if (monthlyRate.signum() == 0) {
+            return principal.divide(BigDecimal.valueOf(n), 2, RoundingMode.DOWN);
+        }
+        final BigDecimal pow = BigDecimal.ONE.add(monthlyRate).pow(n, MathContext.DECIMAL128);
+        final BigDecimal denominator = BigDecimal.ONE.subtract(BigDecimal.ONE.divide(pow, MathContext.DECIMAL128));
+        return principal.multiply(monthlyRate, MathContext.DECIMAL128).divide(denominator, MathContext.DECIMAL128).setScale(2,
+                RoundingMode.DOWN);
+    }
+
     private String resolveBrokenPeriodMethod(final LoanApplicationTerms loanApplicationTerms) {
         if (loanApplicationTerms.isBrokenPeriodMethodResolved()) {
             return loanApplicationTerms.getBrokenPeriodMethod();
@@ -245,7 +338,7 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
             final Money cumulatingInterestPaymentDueToGrace, final LoanApplicationTerms loanApplicationTerms, final int periodNumber,
             final LocalDate periodStartDate, final LocalDate periodEndDate, final SortedMap<LocalDate, Money> principalVariation,
             final Collection<LoanTermVariationsData> termVariations) {
-        validateDays360LevelEmiTerms(loanApplicationTerms, principalVariation, termVariations);
+        validateLevelEmiTerms(BrokenPeriodMethodResolver.DAYS_360_LEVEL_EMI, loanApplicationTerms, principalVariation, termVariations);
 
         final LocalDate interestStartDate;
         if (periodNumber == 1) {
@@ -290,8 +383,8 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
         return new PrincipalInterest(principal, interest, cumulatingInterestPaymentDueToGrace);
     }
 
-    private static void validateDays360LevelEmiTerms(final LoanApplicationTerms terms, final SortedMap<LocalDate, Money> principalVariation,
-            final Collection<LoanTermVariationsData> termVariations) {
+    private static void validateLevelEmiTerms(final String method, final LoanApplicationTerms terms,
+            final SortedMap<LocalDate, Money> principalVariation, final Collection<LoanTermVariationsData> termVariations) {
         final boolean monthly = terms.getRepaymentPeriodFrequencyType() == PeriodFrequencyType.MONTHS
                 && Integer.valueOf(1).equals(terms.getRepaymentEvery());
         final String unsupported;
@@ -312,7 +405,7 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGenerator extends Cumulativ
             return;
         }
         throw new GeneralPlatformDomainRuleException("error.msg.loan.product.broken.period.method.unsupported.terms",
-                BrokenPeriodMethodResolver.DAYS_360_LEVEL_EMI + " does not support " + unsupported + " (loan product "
+                method + " does not support " + unsupported + " (loan product "
                         + terms.getLoanProductId() + ")",
                 terms.getLoanProductId());
     }

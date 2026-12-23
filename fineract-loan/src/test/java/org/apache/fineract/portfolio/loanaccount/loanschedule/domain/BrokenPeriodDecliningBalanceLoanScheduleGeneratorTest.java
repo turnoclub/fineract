@@ -172,52 +172,93 @@ public class BrokenPeriodDecliningBalanceLoanScheduleGeneratorTest {
 
     // --- DMI: DAYS_360_SYMMETRIC ---
 
+    private void givenDmiLoan(final BigDecimal principal, final BigDecimal annualRate, final int tenure, final LocalDate interestStart) {
+        givenLoan(principal, annualRate, tenure, interestStart, BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
+        when(terms.getPrincipal()).thenReturn(Money.of(INR, principal, MC));
+        when(terms.getRepaymentPeriodFrequencyType()).thenReturn(PeriodFrequencyType.MONTHS);
+        when(terms.getRepaymentEvery()).thenReturn(1);
+        when(terms.isLastRepaymentPeriod(anyInt())).thenAnswer(inv -> (int) inv.getArgument(0) == tenure);
+    }
+
+    // DMI loan 44823: 328500 @22%/36m, interest from 26-Feb-2025, first due 05-Apr-2025 (39 days on 30/360).
+    private static final double[] DMI_44823_PRINCIPAL = { 6523.07, 6642.65, 6764.44, 6888.45, 7014.74, 7143.34, 7274.3, 7407.67, 7543.47,
+            7681.77, 7822.6, 7966.02, 8112.06, 8260.78, 8412.23, 8566.45, 8723.51, 8883.44, 9046.3, 9212.15, 9381.04, 9553.02, 9728.16,
+            9906.51, 10088.13, 10273.08, 10461.42, 10653.21, 10848.52, 11047.41, 11249.95, 11456.2, 11666.23, 11880.11, 12097.91,
+            12319.66 };
+    private static final double[] DMI_44823_INTEREST = { 7829.23, 5902.91, 5781.12, 5657.11, 5530.82, 5402.22, 5271.26, 5137.89, 5002.09,
+            4863.79, 4722.96, 4579.54, 4433.5, 4284.78, 4133.33, 3979.11, 3822.05, 3662.12, 3499.26, 3333.41, 3164.52, 2992.54, 2817.4,
+            2639.05, 2457.43, 2272.48, 2084.14, 1892.35, 1697.04, 1498.15, 1295.61, 1089.36, 879.33, 665.45, 447.65, 225.86 };
+
+    // DMI loan 47384: 330945 @24%/48m, interest from 18-Mar-2025, first due 05-Apr-2025 (17 days).
+    private static final double[] DMI_47384_PRINCIPAL = { 4170.51, 4253.93, 4339.0, 4425.78, 4514.3, 4604.59, 4696.68, 4790.61, 4886.42,
+            4984.15, 5083.83, 5185.51, 5289.22, 5395.01, 5502.91, 5612.96, 5725.22, 5839.73, 5956.52, 6075.65, 6197.17, 6321.11, 6447.53,
+            6576.48, 6708.01, 6842.17, 6979.01, 7118.6, 7260.97, 7406.19, 7554.31, 7705.4, 7859.5, 8016.69, 8177.03, 8340.57, 8507.38,
+            8677.53, 8851.08, 9028.1, 9208.66, 9392.84, 9580.69, 9772.31, 9967.75, 10167.11, 10370.45, 10577.83 };
+    private static final double[] DMI_47384_INTEREST = { 3750.71, 6535.48, 6450.41, 6363.63, 6275.11, 6184.82, 6092.73, 5998.8, 5902.99,
+            5805.26, 5705.58, 5603.9, 5500.19, 5394.4, 5286.5, 5176.45, 5064.19, 4949.68, 4832.89, 4713.76, 4592.24, 4468.3, 4341.88,
+            4212.93, 4081.4, 3947.24, 3810.4, 3670.81, 3528.44, 3383.22, 3235.1, 3084.01, 2929.91, 2772.72, 2612.38, 2448.84, 2282.03,
+            2111.88, 1938.33, 1761.31, 1580.75, 1396.57, 1208.72, 1017.1, 821.66, 622.3, 418.96, 211.55 };
+
+    // DMI loan 47752: 408074 @22%/36m, interest from 05-Mar-2025, first due 05-Apr-2025 (exactly 30 days).
+    private static final double[] DMI_47752_PRINCIPAL = { 8103.18, 8251.74, 8403.02, 8557.07, 8713.95, 8873.71, 9036.39, 9202.06, 9370.77,
+            9542.56, 9717.51, 9895.66, 10077.08, 10261.83, 10449.96, 10641.55, 10836.64, 11035.31, 11237.63, 11443.65, 11653.45, 11867.1,
+            12084.66, 12306.21, 12531.83, 12761.58, 12995.54, 13233.79, 13476.41, 13723.48, 13975.08, 14231.29, 14492.19, 14757.88,
+            15028.44, 15303.8 };
+    private static final double[] DMI_47752_INTEREST = { 7481.35, 7332.79, 7181.51, 7027.46, 6870.58, 6710.82, 6548.14, 6382.47, 6213.76,
+            6041.97, 5867.02, 5688.87, 5507.45, 5322.7, 5134.57, 4942.98, 4747.89, 4549.22, 4346.9, 4140.88, 3931.08, 3717.43, 3499.87,
+            3278.32, 3052.7, 2822.95, 2588.99, 2350.74, 2108.12, 1861.05, 1609.45, 1353.24, 1092.34, 826.65, 556.09, 280.56 };
+
     @Test
-    public void days360SymmetricCountsFebruaryAsThirtyDays() {
-        // DMI loan 44823: 328500 @22%/36m, interest start 26-Feb-2025, first due 05-Apr-2025.
-        // 30/360 gives 39 days (ADJUSTED_DAYS_SYMMETRIC gives 40); DMI interest 7829.23, principal 6523.07.
-        final BigDecimal principal = BigDecimal.valueOf(328500);
-        givenLoan(principal, BigDecimal.valueOf(22), 36, LocalDate.of(2025, 2, 26), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
-        final PrincipalInterest result = generate(principal, LocalDate.of(2025, 3, 5), LocalDate.of(2025, 4, 5), 1);
-        // 328500 * 22 / 36000 * 39 = 7829.25 (DMI shows 7829.23, a 2 paise rounding difference on their side)
-        assertEquals(new BigDecimal("7829.25"), result.interest().getAmount());
-        assertEquals(new BigDecimal("6523.06"), result.principal().getAmount());
+    public void days360SymmetricMatchesDmiScheduleWithFebruaryInBrokenPeriod() {
+        givenDmiLoan(BigDecimal.valueOf(328500), BigDecimal.valueOf(22), 36, LocalDate.of(2025, 2, 26));
+        assertNacSchedule(BigDecimal.valueOf(328500), LocalDate.of(2025, 4, 5), DMI_44823_PRINCIPAL, DMI_44823_INTEREST);
+    }
+
+    @Test
+    public void days360SymmetricMatchesDmiScheduleWithShortBrokenPeriod() {
+        givenDmiLoan(BigDecimal.valueOf(330945), BigDecimal.valueOf(24), 48, LocalDate.of(2025, 3, 18));
+        assertNacSchedule(BigDecimal.valueOf(330945), LocalDate.of(2025, 4, 5), DMI_47384_PRINCIPAL, DMI_47384_INTEREST);
+    }
+
+    @Test
+    public void days360SymmetricMatchesDmiScheduleWithThirtyDayFirstPeriod() {
+        givenDmiLoan(BigDecimal.valueOf(408074), BigDecimal.valueOf(22), 36, LocalDate.of(2025, 3, 5));
+        assertNacSchedule(BigDecimal.valueOf(408074), LocalDate.of(2025, 4, 5), DMI_47752_PRINCIPAL, DMI_47752_INTEREST);
     }
 
     @Test
     public void days360SymmetricStartOnThe31stCountsFromTheFirst() {
         // 340000 @24%/36m, interest start 31-Mar-2025, first due 05-May-2025: 34 days as on DMI's schedule.
         final BigDecimal principal = BigDecimal.valueOf(340000);
-        givenLoan(principal, BigDecimal.valueOf(24), 36, LocalDate.of(2025, 3, 31), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
+        givenDmiLoan(principal, BigDecimal.valueOf(24), 36, LocalDate.of(2025, 3, 31));
         final PrincipalInterest result = generate(principal, LocalDate.of(2025, 4, 5), LocalDate.of(2025, 5, 5), 1);
-        // 340000 * 24 / 36000 * 34 = 7706.67 (DMI 7706.66)
-        assertEquals(new BigDecimal("7706.67"), result.interest().getAmount());
+        // trunc(trunc(340000 * 24 / 1200) / 30 * 34) = trunc(6800.00 / 30 * 34) = 7706.66, as DMI shows
+        assertEquals(new BigDecimal("7706.66"), result.interest().getAmount());
+        // trunc(EMI) - trunc(month interest) = 13339.16 - 6800.00
+        assertEquals(new BigDecimal("6539.16"), result.principal().getAmount());
     }
 
     @Test
-    public void days360SymmetricShortPeriodShrinksFirstInstallment() {
-        // Same golden as ADJUSTED_DAYS_SYMMETRIC: 14-Jul-2025 to 05-Aug-2025 is 21 days on 30/360 too.
-        final BigDecimal principal = BigDecimal.valueOf(320000);
-        givenLoan(principal, BigDecimal.valueOf(23), 36, LocalDate.of(2025, 7, 14), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
-        final PrincipalInterest result = generate(principal, LocalDate.of(2025, 7, 5), LocalDate.of(2025, 8, 5), 1);
-        assertEquals(new BigDecimal("4293.33"), result.interest().getAmount());
-        assertEquals(new BigDecimal("6253.78"), result.principal().getAmount());
+    public void days360SymmetricTruncatesRegularInterestAndEmi() {
+        // 383901.13 * 22 / 1200 = 7038.1874 -> 7038.18 (DMI loan 44179, installment 4); EMI 12602.4311 -> 12602.43.
+        final BigDecimal principal = BigDecimal.valueOf(400000);
+        givenDmiLoan(principal, BigDecimal.valueOf(22), 48, LocalDate.of(2025, 2, 12));
+        final PrincipalInterest result = generator.calculatePrincipalInterestComponentsForPeriod(
+                mock(PaymentPeriodsInOneYearCalculator.class), BigDecimal.ZERO, Money.zero(INR, MC), Money.zero(INR, MC),
+                Money.zero(INR, MC), Money.zero(INR, MC),
+                Money.of(INR, new BigDecimal("383901.13"), MC), terms, 4, MC, new TreeMap<>(), new HashMap<>(), LocalDate.of(2025, 5, 5),
+                LocalDate.of(2025, 6, 5), new ArrayList<>());
+        assertEquals(new BigDecimal("7038.18"), result.interest().getAmount());
+        assertEquals(new BigDecimal("5564.25"), result.principal().getAmount());
     }
 
     @Test
-    public void days360SymmetricThirtyDaysReturnsStock() {
-        final BigDecimal principal = BigDecimal.valueOf(300000);
-        givenLoan(principal, BigDecimal.valueOf(22), 36, LocalDate.of(2026, 12, 5), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
-        final PrincipalInterest result = generate(principal, LocalDate.of(2026, 12, 5), LocalDate.of(2027, 1, 5), 1);
-        assertEquals(new BigDecimal("5500.00"), result.interest().getAmount());
-    }
-
-    @Test
-    public void days360SymmetricLeavesLaterPeriodsToStock() {
+    public void days360SymmetricRejectsUnsupportedTerms() {
         final BigDecimal principal = BigDecimal.valueOf(312000);
-        givenLoan(principal, BigDecimal.valueOf(22), 36, LocalDate.of(2026, 4, 21), BrokenPeriodMethodResolver.DAYS_360_SYMMETRIC);
-        final PrincipalInterest result = generate(principal, LocalDate.of(2026, 6, 5), LocalDate.of(2026, 7, 5), 2);
-        assertEquals(new BigDecimal("5720.00"), result.interest().getAmount());
+        givenDmiLoan(principal, BigDecimal.valueOf(22), 36, LocalDate.of(2026, 4, 21));
+        when(terms.isMultiDisburseLoan()).thenReturn(true);
+        assertThrows(GeneralPlatformDomainRuleException.class,
+                () -> generate(principal, LocalDate.of(2026, 6, 5), LocalDate.of(2026, 7, 5), 2));
     }
 
     @Test
