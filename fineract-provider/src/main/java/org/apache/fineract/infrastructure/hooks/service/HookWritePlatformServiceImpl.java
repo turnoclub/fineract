@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.infrastructure.hooks.service;
 
+import static org.apache.fineract.infrastructure.hooks.api.HookApiConstants.apiKeyName;
 import static org.apache.fineract.infrastructure.hooks.api.HookApiConstants.contentTypeName;
 import static org.apache.fineract.infrastructure.hooks.api.HookApiConstants.payloadURLName;
 import static org.apache.fineract.infrastructure.hooks.api.HookApiConstants.webTemplateName;
@@ -42,6 +43,7 @@ import org.apache.fineract.infrastructure.core.domain.AbstractPersistableCustom;
 import org.apache.fineract.infrastructure.core.exception.ErrorHandler;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
 import org.apache.fineract.infrastructure.core.exception.PlatformDataIntegrityException;
+import org.apache.fineract.infrastructure.core.service.StringUtil;
 import org.apache.fineract.infrastructure.hooks.data.HookCreateRequest;
 import org.apache.fineract.infrastructure.hooks.data.HookCreateResponse;
 import org.apache.fineract.infrastructure.hooks.data.HookDeleteRequest;
@@ -89,7 +91,7 @@ public class HookWritePlatformServiceImpl implements HookWritePlatformService {
         try {
             var template = retrieveHookTemplateBy(request.getName());
             var resources = hookEventMapper.map(request.getEvents());
-            var configurations = assembleConfig(request.getConfig(), template);
+            var configurations = assembleConfig(request.getConfig(), template, Set.of());
 
             Template ugdTemplate = null;
 
@@ -156,9 +158,9 @@ public class HookWritePlatformServiceImpl implements HookWritePlatformService {
                 hook.getEvents().forEach(hookResource -> hookResource.setHook(hook));
             }
             if (Objects.nonNull(request.getConfig()) && !request.getConfig().isEmpty()) {
-                changes.put(HookUpdateRequest.Fields.config, request.getConfig());
+                changes.put(HookUpdateRequest.Fields.config, maskApiKey(request.getConfig()));
 
-                hook.setConfig(assembleConfig(request.getConfig(), hook.getTemplate()));
+                hook.setConfig(assembleConfig(request.getConfig(), hook.getTemplate(), hook.getConfig()));
                 hook.getConfig().forEach(hookConfiguration -> hookConfiguration.setHook(hook));
                 validatePayloadUrl(hook.getConfig());
             }
@@ -201,7 +203,13 @@ public class HookWritePlatformServiceImpl implements HookWritePlatformService {
         return template;
     }
 
-    private Set<HookConfiguration> assembleConfig(final Map<String, String> hookConfig, final HookTemplate template) {
+    /**
+     * Keeps only the template's fields, stored under the template's own field name so lookups by exact name work
+     * whatever casing the client sent. An "Api Key" equal to the masked form of the stored one (a GET-then-PUT round
+     * trip) keeps the stored key.
+     */
+    private Set<HookConfiguration> assembleConfig(final Map<String, String> hookConfig, final HookTemplate template,
+            final Set<HookConfiguration> existingConfig) {
 
         final Set<HookConfiguration> configuration = new HashSet<>();
         final Set<HookSchema> fields = template.getFields();
@@ -211,8 +219,8 @@ public class HookWritePlatformServiceImpl implements HookWritePlatformService {
                 final String fieldName = field.getFieldName();
                 if (fieldName.equalsIgnoreCase(configEntry.getKey())) {
 
-                    final HookConfiguration config = HookConfiguration.createNewWithoutHook(field.getFieldType(), configEntry.getKey(),
-                            configEntry.getValue());
+                    final String value = keepStoredApiKeyIfMasked(fieldName, configEntry.getValue(), existingConfig);
+                    final HookConfiguration config = HookConfiguration.createNewWithoutHook(field.getFieldType(), fieldName, value);
                     configuration.add(config);
                     break;
                 }
@@ -221,6 +229,28 @@ public class HookWritePlatformServiceImpl implements HookWritePlatformService {
         }
 
         return configuration;
+    }
+
+    private static String keepStoredApiKeyIfMasked(final String fieldName, final String newValue,
+            final Set<HookConfiguration> existingConfig) {
+        if (!apiKeyName.equalsIgnoreCase(fieldName) || newValue == null || existingConfig == null) {
+            return newValue;
+        }
+        for (final HookConfiguration stored : existingConfig) {
+            final String storedValue = stored.getFieldValue();
+            if (apiKeyName.equalsIgnoreCase(stored.getFieldName()) && storedValue != null
+                    && newValue.equals(StringUtil.maskValue(storedValue))) {
+                return storedValue;
+            }
+        }
+        return newValue;
+    }
+
+    /** The update response echoes the request config, so the key is masked there as well. */
+    private static Map<String, String> maskApiKey(final Map<String, String> config) {
+        final Map<String, String> masked = new HashMap<>(config);
+        masked.replaceAll((key, value) -> apiKeyName.equalsIgnoreCase(key) && value != null ? StringUtil.maskValue(value) : value);
+        return masked;
     }
 
     private void validatePayloadUrl(final Set<HookConfiguration> config) {

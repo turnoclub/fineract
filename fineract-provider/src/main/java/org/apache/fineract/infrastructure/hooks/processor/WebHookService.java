@@ -44,16 +44,17 @@ public interface WebHookService {
     @GET
     Call<Void> sendEmptyRequest(@Url String url);
 
-    // Template - Web
+    // Template - Web. apiKey is the hook's optional "Api Key"; Retrofit omits a header whose value is null.
     @POST
     Call<Void> sendJsonRequest(@Url String url, @Header(ENTITY_HEADER) String entityHeader, @Header(ACTION_HEADER) String actionHeader,
-            @Header(TENANT_HEADER) String tenantHeader, @Header(ENDPOINT_HEADER) String endpointHeader, @Body JsonObject result);
+            @Header(TENANT_HEADER) String tenantHeader, @Header(ENDPOINT_HEADER) String endpointHeader,
+            @Header(API_KEY_HEADER) String apiKey, @Body JsonObject result);
 
     @FormUrlEncoded
     @POST
     Call<Void> sendFormRequest(@Url String url, @Header(ENTITY_HEADER) String entityHeader, @Header(ACTION_HEADER) String actionHeader,
             @Header(TENANT_HEADER) String tenantHeader, @Header(ENDPOINT_HEADER) String endpointHeader,
-            @FieldMap Map<String, String> params);
+            @Header(API_KEY_HEADER) String apiKey, @FieldMap Map<String, String> params);
 
     // Template - SMS Bridge
     @POST

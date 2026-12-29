@@ -23,19 +23,26 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.apache.fineract.infrastructure.core.exception.PlatformApiDataValidationException;
+import org.apache.fineract.infrastructure.hooks.data.HookCreateRequest;
+import org.apache.fineract.infrastructure.hooks.data.HookEventData;
 import org.apache.fineract.infrastructure.hooks.data.HookUpdateRequest;
 import org.apache.fineract.infrastructure.hooks.data.HookUpdateResponse;
 import org.apache.fineract.infrastructure.hooks.domain.Hook;
+import org.apache.fineract.infrastructure.hooks.domain.HookConfiguration;
 import org.apache.fineract.infrastructure.hooks.domain.HookRepository;
+import org.apache.fineract.infrastructure.hooks.domain.HookResource;
 import org.apache.fineract.infrastructure.hooks.domain.HookSchema;
 import org.apache.fineract.infrastructure.hooks.domain.HookTemplate;
 import org.apache.fineract.infrastructure.hooks.domain.HookTemplateRepository;
@@ -46,6 +53,7 @@ import org.apache.fineract.template.domain.TemplateRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import retrofit2.Call;
@@ -76,7 +84,7 @@ class HookWritePlatformServiceImplTest {
         service = new HookWritePlatformServiceImpl(hookRepository, hookTemplateRepository, ugdTemplateRepository, processorHelper,
                 hookEventMapper);
         hook = new Hook().setName("Notify CRM").setIsActive(true);
-        when(hookRepository.findById(1L)).thenReturn(Optional.of(hook));
+        lenient().when(hookRepository.findById(1L)).thenReturn(Optional.of(hook));
     }
 
     @Test
@@ -132,5 +140,82 @@ class HookWritePlatformServiceImplTest {
         verify(call).execute();
         assertTrue(response.getChanges().containsKey(HookUpdateRequest.Fields.config));
         verify(hookRepository).saveAndFlush(hook);
+    }
+
+    private HookTemplate webTemplateWithApiKey() {
+        final HookTemplate template = new HookTemplate().setName("Web");
+        template.setFields(Set.of(new HookSchema().setFieldType("string").setFieldName("Payload URL"),
+                new HookSchema().setFieldType("string").setFieldName("Content Type"),
+                new HookSchema().setFieldType("string").setFieldName("Api Key").setOptional(true)));
+        hook.setTemplate(template);
+        return template;
+    }
+
+    private void payloadUrlIsReachable() throws Exception {
+        when(processorHelper.createWebHookService("https://example.com/hook")).thenReturn(webHookService);
+        when(webHookService.sendEmptyRequest("https://example.com/hook")).thenReturn(call);
+    }
+
+    private static String configValue(Hook hook, String fieldName) {
+        return hook.getConfig().stream().filter(c -> c.getFieldName().equals(fieldName)).map(HookConfiguration::getFieldValue).findFirst()
+                .orElse(null);
+    }
+
+    private HookCreateRequest createRequest(Map<String, String> config) {
+        return HookCreateRequest.builder().name("Web").displayName("turno").isActive(true)
+                .events(List.of(HookEventData.instance("REPAYMENT", "LOAN"))).config(config).build();
+    }
+
+    @Test
+    void createHookAcceptsAWebHookWithoutTheOptionalApiKey() throws Exception {
+        final HookTemplate template = webTemplateWithApiKey();
+        when(hookTemplateRepository.findOne("Web")).thenReturn(template);
+        when(hookEventMapper.map(anyList())).thenReturn(Set.of(new HookResource()));
+        payloadUrlIsReachable();
+
+        service.createHook(createRequest(Map.of("Payload URL", "https://example.com/hook", "Content Type", "json")));
+
+        verify(hookRepository).saveAndFlush(any(Hook.class));
+    }
+
+    @Test
+    void createHookStoresTheApiKeyUnderTheTemplateFieldName() throws Exception {
+        final HookTemplate template = webTemplateWithApiKey();
+        when(hookTemplateRepository.findOne("Web")).thenReturn(template);
+        when(hookEventMapper.map(anyList())).thenReturn(Set.of(new HookResource()));
+        payloadUrlIsReachable();
+        final ArgumentCaptor<Hook> saved = ArgumentCaptor.forClass(Hook.class);
+
+        service.createHook(
+                createRequest(Map.of("Payload URL", "https://example.com/hook", "Content Type", "json", "api key", "token-123456")));
+
+        verify(hookRepository).saveAndFlush(saved.capture());
+        assertEquals("token-123456", configValue(saved.getValue(), "Api Key"));
+    }
+
+    @Test
+    void updateHookKeepsTheStoredApiKeyWhenItsMaskedFormIsSentBack() throws Exception {
+        webTemplateWithApiKey();
+        hook.getConfig().add(HookConfiguration.createNew(hook, "string", "Api Key", "token-123456"));
+        payloadUrlIsReachable();
+
+        final HookUpdateResponse response = service.updateHook(HookUpdateRequest.builder().id(1L)
+                .config(Map.of("Payload URL", "https://example.com/hook", "Content Type", "json", "Api Key", "t*******3456")).build());
+
+        assertEquals("token-123456", configValue(hook, "Api Key"));
+        assertEquals("t*******3456", ((Map<?, ?>) response.getChanges().get(HookUpdateRequest.Fields.config)).get("Api Key"));
+    }
+
+    @Test
+    void updateHookReplacesTheApiKeyAndMasksItInTheResponse() throws Exception {
+        webTemplateWithApiKey();
+        hook.getConfig().add(HookConfiguration.createNew(hook, "string", "Api Key", "token-123456"));
+        payloadUrlIsReachable();
+
+        final HookUpdateResponse response = service.updateHook(HookUpdateRequest.builder().id(1L)
+                .config(Map.of("Payload URL", "https://example.com/hook", "Content Type", "json", "Api Key", "token-new-7890")).build());
+
+        assertEquals("token-new-7890", configValue(hook, "Api Key"));
+        assertEquals("t*********7890", ((Map<?, ?>) response.getChanges().get(HookUpdateRequest.Fields.config)).get("Api Key"));
     }
 }

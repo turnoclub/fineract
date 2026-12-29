@@ -20,6 +20,7 @@ package org.apache.fineract.infrastructure.hooks.processor;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -53,9 +54,25 @@ class ProcessorHelperTest {
 
         final WebHookService service = processorHelper.createWebHookService(url);
 
-        assertEquals(url, service.sendJsonRequest(url, "CLIENT", "CREATE", "default", null, new JsonObject()).request().url().toString());
-        assertEquals(url, service.sendFormRequest(url, "CLIENT", "CREATE", "default", null, Map.of()).request().url().toString());
+        assertEquals(url,
+                service.sendJsonRequest(url, "CLIENT", "CREATE", "default", null, null, new JsonObject()).request().url().toString());
+        assertEquals(url, service.sendFormRequest(url, "CLIENT", "CREATE", "default", null, null, Map.of()).request().url().toString());
         assertEquals(url, service.sendEmptyRequest(url).request().url().toString());
+    }
+
+    @Test
+    void sendsTheApiKeyHeaderOnlyWhenOneIsGiven() {
+        final String url = "https://example.com/hook";
+        final WebHookService service = processorHelper.createWebHookService(url);
+
+        assertEquals("token-1", service.sendJsonRequest(url, "LOAN", "REPAYMENT", "default", null, "token-1", new JsonObject()).request()
+                .header("X-Fineract-API-Key"));
+        assertEquals("token-1", service.sendFormRequest(url, "LOAN", "REPAYMENT", "default", null, "token-1", Map.of()).request()
+                .header("X-Fineract-API-Key"));
+        assertNull(service.sendJsonRequest(url, "LOAN", "REPAYMENT", "default", null, null, new JsonObject()).request()
+                .header("X-Fineract-API-Key"));
+        assertNull(
+                service.sendFormRequest(url, "LOAN", "REPAYMENT", "default", null, null, Map.of()).request().header("X-Fineract-API-Key"));
     }
 
     @Test

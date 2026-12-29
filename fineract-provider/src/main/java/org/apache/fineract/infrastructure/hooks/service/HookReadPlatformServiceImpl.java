@@ -26,6 +26,8 @@ import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.fineract.infrastructure.core.domain.JdbcSupport;
+import org.apache.fineract.infrastructure.core.service.StringUtil;
+import org.apache.fineract.infrastructure.hooks.api.HookApiConstants;
 import org.apache.fineract.infrastructure.hooks.data.HookData;
 import org.apache.fineract.infrastructure.hooks.data.HookDetailsData;
 import org.apache.fineract.infrastructure.hooks.data.HookEventData;
@@ -176,8 +178,16 @@ public class HookReadPlatformServiceImpl implements HookReadPlatformService {
         public HookFieldData mapRow(final ResultSet rs, @SuppressWarnings("unused") final int rowNum) throws SQLException {
             final String fieldName = rs.getString("field_name");
             final String fieldValue = rs.getString("field_value");
-            return HookFieldData.fromConfig(fieldName, fieldValue);
+            return configField(fieldName, fieldValue);
         }
+    }
+
+    /** Never returns a stored "Api Key" in plain text; updateHook keeps it when the masked form is sent back. */
+    static HookFieldData configField(final String fieldName, final String fieldValue) {
+        if (HookApiConstants.apiKeyName.equalsIgnoreCase(fieldName) && fieldValue != null) {
+            return HookFieldData.fromConfig(fieldName, StringUtil.maskValue(fieldValue));
+        }
+        return HookFieldData.fromConfig(fieldName, fieldValue);
     }
 
     @RequiredArgsConstructor
